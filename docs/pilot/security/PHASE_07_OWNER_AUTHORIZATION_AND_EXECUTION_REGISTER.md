@@ -15,9 +15,9 @@ To safeguard production integrity and institutional confidentiality, ACREVIA ope
 - **MODE A — PRE-AUTHORIZATION SECURITY PREFLIGHT (ACTIVE):**
   - All local audits, DDL compilation checks, in-memory isolation simulations, and static security evaluations are executed.
   - Zero cloud network calls, zero branch provisioning, and zero production database queries are permitted.
-- **MODE B — AUTHORIZED REMOTE CLOUD EXECUTION (PENDING OWNER APPROVAL):**
-  - Triggered only upon explicit, attributable owner authorization.
-  - Provisions an isolated Neon staging database branch (`staging-rls-phase05`) in Singapore (`aws-ap-southeast-1`), creates restricted runtime role `acrevia_staging_app`, executes Alembic migration `a1089411c87d`, runs `verify_staging_rls.py`, and records physical evidence.
+- **MODE B — AUTHORIZED LOCAL IMPLEMENTATION (TIER B ACTIVE — 2026-11-25):**
+  - Owner authorized Tier B local code, migration, governance, and offline test implementation (`D-01` Option B, `D-02` Option A -> C, `D-03` Option C, reconciled `DB-AUTH-01`, `DB-GRANT-APPLY-01`, and `GATE-05` -> `staging-rls-phase07`).
+  - Live Neon cloud execution (Tier C on `staging-rls-phase07` in `aws-ap-southeast-1`) remains separately gated on `GATE-02`..`GATE-05` live execution.
 
 ---
 
@@ -29,7 +29,7 @@ To safeguard production integrity and institutional confidentiality, ACREVIA ope
 | **GATE-02** | Creation of unprivileged runtime database role `acrevia_staging_app` (`NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`). | Project Owner | `[ ] UNCHECKED (AWAITING SIGN-OFF)` | Unlocks role provisioning on staging branch. |
 | **GATE-03** | Physical execution of Alembic RLS migration `a1089411c87d` applying 751 atomic DDL statements to `neondb_staging`. | Project Owner | `[ ] UNCHECKED (AWAITING SIGN-OFF)` | Unlocks database schema mutation on staging. |
 | **GATE-04** | Execution of automated staging RLS verification harness (`scripts/verify_staging_rls.py`) against live staging endpoint. | Project Owner | `[ ] UNCHECKED (AWAITING SIGN-OFF)` | Unlocks automated catalog probe and cross-tenant tests. |
-| **GATE-05** | Teardown and deprovisioning schedule of `staging-rls-phase05` post-verification. | Project Owner | `[ ] UNCHECKED (AWAITING SIGN-OFF)` | Controls cloud resource retention and cleanup. |
+| **GATE-05** | Teardown and deprovisioning schedule of `staging-rls-phase07` post-verification. | Project Owner | `[ ] UNCHECKED (TIER C LIVE PENDING)` | Controls cloud resource retention and cleanup. |
 
 ---
 

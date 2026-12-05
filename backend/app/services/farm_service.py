@@ -88,6 +88,11 @@ class FarmService:
             db=db,
             allowed_farm_roles=["OWNER", "MANAGER"]
         )
+        location_changed = (
+            (data.district is not None and data.district != farm.district)
+            or (data.mandal is not None and data.mandal != farm.mandal)
+            or (data.village is not None and data.village != farm.village)
+        )
         if data.name is not None:
             farm.name = data.name
         if data.district is not None:
@@ -98,6 +103,16 @@ class FarmService:
             farm.village = data.village
         if data.total_acreage is not None:
             farm.total_acreage = data.total_acreage
+
+        if location_changed:
+            from backend.app.services.regional_pulse_service import RegionalPulseService
+            RegionalPulseService.stage_provenance_outbox_event(
+                db=db,
+                entity_type="FARM",
+                entity_id=farm.id,
+                event_type="FARM_LOCATION_UPDATED",
+                district=farm.district,
+            )
 
         db.commit()
         db.refresh(farm)
@@ -110,6 +125,37 @@ class FarmService:
             resource_type="FARM",
             resource_id=farm.id
         )
+        return farm
+
+    @staticmethod
+    def set_farm_archived(farm_id: str, archived: bool, user: User, db: Session) -> Farm:
+        """Archives or unarchives a farm and emits a transactional provenance outbox event."""
+        farm = verify_farm_access(
+            farm_id=farm_id,
+            user=user,
+            db=db,
+            allowed_farm_roles=["OWNER", "MANAGER"],
+        )
+        if farm.is_archived != archived:
+            farm.is_archived = archived
+            from backend.app.services.regional_pulse_service import RegionalPulseService
+            RegionalPulseService.stage_provenance_outbox_event(
+                db=db,
+                entity_type="FARM",
+                entity_id=farm.id,
+                event_type="FARM_ARCHIVED" if archived else "FARM_UNARCHIVED",
+                district=farm.district,
+            )
+            db.commit()
+            db.refresh(farm)
+            AuditService.record_action(
+                db=db,
+                user_id=user.id,
+                farm_id=farm.id,
+                action="ARCHIVE" if archived else "UNARCHIVE",
+                resource_type="FARM",
+                resource_id=farm.id,
+            )
         return farm
 
     @staticmethod

@@ -6,13 +6,16 @@ Enterprise-grade settings management with environment variable overrides.
 import os
 from pathlib import Path
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
     pass
+
+_DEV_JWT_DEFAULT = "acrevia-dev-secret-key-change-in-production-0123456789abcdef"
+_VALID_ENVIRONMENTS = {"development", "test", "staging", "production"}
 
 
 class Settings(BaseModel):
@@ -48,7 +51,7 @@ class Settings(BaseModel):
     JWT_SECRET_KEY: str = Field(
         default_factory=lambda: os.getenv(
             "JWT_SECRET_KEY",
-            "acrevia-dev-secret-key-change-in-production-0123456789abcdef"
+            _DEV_JWT_DEFAULT
         )
     )
     JWT_ALGORITHM: str = "HS256"
@@ -112,6 +115,31 @@ class Settings(BaseModel):
     SUPPORTED_CROPS: List[str] = ["cotton", "rice", "chilli"]
     SUPPORTED_LANGUAGES: List[str] = ["te", "en", "hi"]
     MAX_IMAGE_UPLOAD_BYTES: int = 10 * 1024 * 1024  # 10 MB
+
+    @model_validator(mode="after")
+    def validate_fail_closed_security(self) -> "Settings":
+        env = (self.ENVIRONMENT or "").strip().lower()
+        if env not in _VALID_ENVIRONMENTS:
+            raise ValueError(
+                f"Invalid ACREVIA_ENV '{self.ENVIRONMENT}'. Expected one of: {sorted(_VALID_ENVIRONMENTS)}"
+            )
+
+        if env in {"staging", "production"}:
+            if self.DEBUG:
+                raise ValueError(f"DEBUG must be false in '{env}' environment.")
+            if not self.DATABASE_URL or not self.DATABASE_URL.startswith("postgresql"):
+                raise ValueError(
+                    f"DATABASE_URL must be an explicit PostgreSQL connection URI in '{env}' (SQLite fallback rejected)."
+                )
+            if not self.JWT_SECRET_KEY or self.JWT_SECRET_KEY == _DEV_JWT_DEFAULT or len(self.JWT_SECRET_KEY) < 32:
+                raise ValueError(
+                    f"JWT_SECRET_KEY must be explicitly configured with >= 32 non-default characters in '{env}'."
+                )
+            if self.RATE_LIMIT_FAIL_MODE != "fail_closed":
+                raise ValueError(
+                    f"RATE_LIMIT_FAIL_MODE must be 'fail_closed' in '{env}' environment."
+                )
+        return self
 
 
 settings = Settings()

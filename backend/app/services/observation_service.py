@@ -47,6 +47,14 @@ class ObservationService:
             symptom_tags=data.symptom_tags
         )
         db.add(observation)
+        db.flush()
+        from backend.app.services.regional_pulse_service import RegionalPulseService
+        RegionalPulseService.stage_provenance_outbox_event(
+            db=db,
+            entity_type="OBSERVATION",
+            entity_id=observation.id,
+            event_type="OBSERVATION_CREATED",
+        )
         db.commit()
         db.refresh(observation)
 

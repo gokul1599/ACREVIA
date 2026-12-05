@@ -5,8 +5,8 @@
 **Target Phase:** Phase 07 — PostgreSQL RLS Tenant Isolation & Regional Aggregation Privacy  
 **Document ID:** `ACR-DEC-P07-REGIONAL-PULSE-DOSSIER`  
 **Classification:** RESTRICTED — GOVERNANCE & ARCHITECTURE DECISION DOSSIER  
-**Execution Mode:** `MODE A ONLY` (Architecture Assessment & Governance Documentation)  
-**Document Status:** `PENDING_PROJECT_OWNER_AUTHORIZATION`
+**Execution Mode:** `MODE B (TIER B LOCAL IMPLEMENTATION AUTHORIZED)`  
+**Document Status:** `APPROVED_BY_PROJECT_OWNER (2026-11-25)`
 
 ---
 
@@ -21,9 +21,9 @@ Under strict Mode A constraints, engineering has verified that:
 
 | Decision ID | Subject | Current State | Evaluated Options | Engineering Recommendation | Owner Decision |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`D-01`** | Official Advisory Visibility vs. Minimum-Farm Privacy ($N \ge 3$) | `STATIC_DDL_EXEMPTION_ABSENT` & `RLS-WRITE-AUTH-01` (Unreadable by Farmers; Non-Admin Write Permitted) | Options A, B, C, D | **Option B for GA (Dedicated Table); Option C for Pilot ONLY with Write-Side Hardening** | **`PENDING`** |
-| **`D-02`** | `OFFICIAL_ADVISORY` Terminology and Source Authenticity | `OFFICIAL_SOURCE_NOT_INDEPENDENTLY_VERIFIED` (Admin Authoring) | Options A, B, C | **Option A (Retain Enum, Mandate Transparent "Platform Broadcast" UI Label for Pilot; Implement Option C for GA)** | **`PENDING`** |
-| **`D-03`** | Independent Agronomic Peer-Review Workflow | `EXPERT_SELF_CERTIFIED` (Single-Actor Creation) | Options A, B, C | **Option C (Flexible Review Workflow: Accept Expert-Authored for Pilot; Build Dedicated Review Route for GA)** | **`PENDING`** |
+| **`D-01`** | Official Advisory Visibility vs. Minimum-Farm Privacy ($N \ge 3$) | `STATIC_DDL_EXEMPTION_ABSENT` & `RLS-WRITE-AUTH-01` | Options A, B, C, D | **Option B (Dedicated `official_advisories` Table)** | **`APPROVED: OPTION B`** |
+| **`D-02`** | `OFFICIAL_ADVISORY` Terminology and Source Authenticity | `OFFICIAL_SOURCE_NOT_INDEPENDENTLY_VERIFIED` | Options A, B, C | **Option A (Pilot) -> Option C (GA)** | **`APPROVED: OPTION A -> C`** |
+| **`D-03`** | Independent Agronomic Peer-Review Workflow | `EXPERT_SELF_CERTIFIED` | Options A, B, C | **Option C (Flexible Review Workflow)** | **`APPROVED: OPTION C`** |
 
 ---
 
@@ -158,8 +158,8 @@ Allows rapid pilot operations while creating a formal, auditable bridge for rese
 
 | Decision ID | Selected Option (A / B / C / D) | Authorizing Signature | Date | Implementation Phase Target |
 | :---: | :---: | :---: | :---: | :---: |
-| **`D-01`** | `[ PENDING OWNER INPUT ]` | `____________________` | `____-__-__` | Phase 07 Staging / Phase 08 |
-| **`D-02`** | `[ PENDING OWNER INPUT ]` | `____________________` | `____-__-__` | Phase 07 Pilot Frontend / Phase 08 |
-| **`D-03`** | `[ PENDING OWNER INPUT ]` | `____________________` | `____-__-__` | Phase 08 Sprint 1 |
+| **`D-01`** | `Option B (official_advisories)` | `Gokul k (Owner)` | `2026-11-25` | Phase 07 Tier B |
+| **`D-02`** | `Option A (Pilot) -> Option C (GA)` | `Gokul k (Owner)` | `2026-11-25` | Phase 07 Tier B / Phase 08 |
+| **`D-03`** | `Option C (Flexible Review)` | `Gokul k (Owner)` | `2026-11-25` | Phase 07 Tier B |
 
 *Note: In accordance with Mode A restrictions, zero code changes reflecting these decisions have been implemented.*

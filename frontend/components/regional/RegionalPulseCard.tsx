@@ -18,7 +18,7 @@ export const RegionalPulseCard: React.FC<RegionalPulseCardProps> = ({ signal, la
   const getConfidenceBadge = () => {
     switch (signal.confidence_tier) {
       case "OFFICIAL_ADVISORY":
-        return <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-blue-100 text-blue-800 border border-blue-300">🏛 Official Advisory</span>;
+        return <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-blue-100 text-blue-800 border border-blue-300">📢 Platform Administrator Broadcast (Manual Notice)</span>;
       case "EXPERT_REVIEWED":
         return <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">✓ Expert Confirmed</span>;
       case "AI_ASSISTED":

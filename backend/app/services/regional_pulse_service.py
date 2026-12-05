@@ -7,16 +7,19 @@ and sensational outbreak claim suppression.
 from datetime import datetime, timezone
 import logging
 import re
+import uuid
 from typing import Any, Dict, List, Optional
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, or_
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.models.regional_pulse import (
     RegionalSignal,
     RegionalSignalEvidence,
+    OfficialAdvisory,
+    ProvenanceOutboxEvent,
 )
-from backend.app.schemas.regional_pulse import RegionalSignalCreate
+from backend.app.schemas.regional_pulse import RegionalSignalCreate, OfficialAdvisoryCreate
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +217,7 @@ class RegionalPulseService:
             recommended_action=action_clean.strip(),
             observed_start_date=data.observed_start_date,
             observed_end_date=data.observed_end_date,
+            created_by_user_id=actor_id,
         )
         db.add(signal)
         db.flush()
@@ -547,7 +551,7 @@ class RegionalPulseService:
         if current_count < MINIMUM_DISTINCT_FARMS_THRESHOLD:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Cannot recover signal: verified distinct farms ({current_count}) remains below threshold ({MINIMUM_DISTINCT_FARMS_THRESHOLD})",
+                detail="Cannot recover signal: verified distinct farms remains below minimum privacy threshold",
             )
 
         # Semantic distinction between AGRICULTURAL_EXPERT and ADMIN
@@ -584,3 +588,373 @@ class RegionalPulseService:
         )
 
         return signal
+
+    @staticmethod
+    def stage_provenance_outbox_event(
+        db: Session,
+        entity_type: str,
+        entity_id: str,
+        event_type: str,
+        district: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> ProvenanceOutboxEvent:
+        """
+        Stages a transactional outbox event in the caller's active DB transaction
+        when underlying Farm, Observation, or RiskAlert state changes.
+        """
+        key = idempotency_key or f"{entity_type}:{entity_id}:{event_type}:{uuid.uuid4()}"
+        existing = db.scalars(
+            select(ProvenanceOutboxEvent).where(ProvenanceOutboxEvent.idempotency_key == key)
+        ).first()
+        if existing:
+            return existing
+
+        event = ProvenanceOutboxEvent(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            district=district,
+            event_type=event_type,
+            idempotency_key=key,
+            status="PENDING",
+        )
+        db.add(event)
+        return event
+
+    @staticmethod
+    def process_provenance_outbox(
+        db: Session,
+        batch_size: int = 50,
+        max_attempts: int = 3,
+    ) -> Dict[str, int]:
+        """
+        OUTBOX-CONSUMER-01: Bounded, idempotent at-least-once outbox processor.
+        Claims PENDING ProvenanceOutboxEvent rows, resolves affected RegionalSignal IDs,
+        and invokes revalidate_signal_provenance() inside per-event savepoints.
+        Preserves outer caller transaction ownership (never calls commit/rollback).
+        """
+        from backend.app.models.observation import Observation
+        from backend.app.models.risk_alert import RiskAlert
+
+        stats = {"claimed": 0, "processed": 0, "retried": 0, "dead_lettered": 0}
+        stmt = (
+            select(ProvenanceOutboxEvent)
+            .where(
+                ProvenanceOutboxEvent.status == "PENDING",
+                ProvenanceOutboxEvent.attempts < max_attempts,
+            )
+            .order_by(ProvenanceOutboxEvent.created_at.asc())
+            .limit(batch_size)
+        )
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update(skip_locked=True)
+
+        events = list(db.scalars(stmt).all())
+        stats["claimed"] = len(events)
+
+        for ev in events:
+            try:
+                with db.begin_nested():
+                    signal_ids = set()
+                    if ev.entity_type == "OBSERVATION":
+                        rows = db.scalars(
+                            select(RegionalSignalEvidence.signal_id).where(
+                                RegionalSignalEvidence.evidence_type.in_(("OBSERVATION_REF", "OBSERVATION")),
+                                RegionalSignalEvidence.evidence_reference_id == ev.entity_id,
+                            )
+                        ).all()
+                        signal_ids.update(rows)
+                    elif ev.entity_type == "RISK_ALERT":
+                        rows = db.scalars(
+                            select(RegionalSignalEvidence.signal_id).where(
+                                RegionalSignalEvidence.evidence_type.in_(("RISKCAST_ALERT", "RISK_ALERT")),
+                                RegionalSignalEvidence.evidence_reference_id == ev.entity_id,
+                            )
+                        ).all()
+                        signal_ids.update(rows)
+                    elif ev.entity_type == "FARM":
+                        obs_ids = list(
+                            db.scalars(select(Observation.id).where(Observation.farm_id == ev.entity_id)).all()
+                        )
+                        alert_ids = list(
+                            db.scalars(select(RiskAlert.id).where(RiskAlert.farm_id == ev.entity_id)).all()
+                        )
+                        if obs_ids:
+                            signal_ids.update(
+                                db.scalars(
+                                    select(RegionalSignalEvidence.signal_id).where(
+                                        RegionalSignalEvidence.evidence_type.in_(("OBSERVATION_REF", "OBSERVATION")),
+                                        RegionalSignalEvidence.evidence_reference_id.in_(obs_ids),
+                                    )
+                                ).all()
+                            )
+                        if alert_ids:
+                            signal_ids.update(
+                                db.scalars(
+                                    select(RegionalSignalEvidence.signal_id).where(
+                                        RegionalSignalEvidence.evidence_type.in_(("RISKCAST_ALERT", "RISK_ALERT")),
+                                        RegionalSignalEvidence.evidence_reference_id.in_(alert_ids),
+                                    )
+                                ).all()
+                            )
+
+                    for sig_id in sorted(signal_ids):
+                        RegionalPulseService.revalidate_signal_provenance(db, sig_id)
+
+                    ev.attempts = (ev.attempts or 0) + 1
+                    ev.status = "PROCESSED"
+                    ev.processed_at = datetime.now(timezone.utc)
+                    ev.last_error = None
+                    stats["processed"] += 1
+            except Exception as exc:
+                ev.attempts = (ev.attempts or 0) + 1
+                ev.last_error = str(exc)[:500]
+                if ev.attempts >= max_attempts:
+                    ev.status = "DEAD_LETTER"
+                    stats["dead_lettered"] += 1
+                else:
+                    stats["retried"] += 1
+
+        return stats
+
+    @staticmethod
+    def review_signal(
+        db: Session,
+        signal_id: str,
+        reviewer_id: str,
+        actor_roles: List[str],
+        decision: str,
+        review_notes: Optional[str] = None,
+    ) -> RegionalSignal:
+        """
+        D-03 Option C (EXP-AUTH-01): Independent agronomic peer-review workflow.
+        Enforces:
+        1. Privileged role ('AGRICULTURAL_EXPERT' or 'ADMIN').
+        2. Separation of duties: reviewer_id != created_by_user_id for promotions.
+        3. Expert standing: ExpertProfile.verification_status == 'APPROVED' and active
+           ExpertDistrictAssignment matching signal.district (for AGRICULTURAL_EXPERT).
+        4. Row-level FOR UPDATE lock + 409 Conflict on already-reviewed signals.
+        """
+        from backend.app.models.expert_profile import ExpertProfile, ExpertDistrictAssignment
+        from backend.app.services.audit_service import AuditService
+
+        is_expert = "AGRICULTURAL_EXPERT" in actor_roles
+        is_admin = "ADMIN" in actor_roles
+        if not (is_expert or is_admin):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only verified AGRICULTURAL_EXPERT or ADMIN roles may review regional signals",
+            )
+
+        if is_expert and not is_admin:
+            profile = db.scalars(
+                select(ExpertProfile).where(ExpertProfile.user_id == reviewer_id)
+            ).first()
+            if not profile or profile.verification_status != "APPROVED":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Expert profile must be APPROVED before reviewing regional signals",
+                )
+
+        stmt = (
+            select(RegionalSignal)
+            .where(RegionalSignal.id == signal_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        signal = db.scalars(stmt).first()
+        if not signal:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Regional signal not found")
+
+        if is_expert and not is_admin:
+            assignment = db.scalars(
+                select(ExpertDistrictAssignment).where(
+                    ExpertDistrictAssignment.user_id == reviewer_id,
+                    ExpertDistrictAssignment.district == signal.district,
+                    ExpertDistrictAssignment.is_active == True,
+                )
+            ).first()
+            if not assignment:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Expert is not assigned to district '{signal.district}'",
+                )
+
+        if signal.created_by_user_id and signal.created_by_user_id == reviewer_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Reviewer cannot self-review or promote their own regional signal",
+            )
+
+        if signal.validation_status in ("EXPERT_CONFIRMED", "REJECTED_BY_EXPERT"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Signal has already been reviewed (status: {signal.validation_status})",
+            )
+
+        if signal.validation_status not in ("UNVALIDATED_OBSERVATION", "PENDING_EXPERT_REVIEW"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Signal status '{signal.validation_status}' is not eligible for expert review",
+            )
+
+        previous_status = signal.validation_status
+        signal.validation_status = "EXPERT_CONFIRMED" if decision == "APPROVE" else "REJECTED_BY_EXPERT"
+        signal.reviewed_by_user_id = reviewer_id
+        signal.reviewed_at = datetime.now(timezone.utc)
+        signal.review_notes = review_notes
+        signal.source_version = (signal.source_version or 1) + 1
+
+        AuditService.stage_activity(
+            db=db,
+            action="REVIEW_REGIONAL_SIGNAL",
+            resource_type="REGIONAL_SIGNAL",
+            resource_id=signal.id,
+            user_id=reviewer_id,
+            metadata={
+                "signal_id": signal.id,
+                "previous_status": previous_status,
+                "new_status": signal.validation_status,
+                "decision": decision,
+            },
+        )
+        return signal
+
+    @staticmethod
+    def publish_official_advisory(
+        db: Session,
+        data: OfficialAdvisoryCreate,
+        actor_roles: List[str],
+        actor_id: str,
+    ) -> OfficialAdvisory:
+        """D-01 Option B: Publish zero-telemetry advisory in dedicated official_advisories table."""
+        from backend.app.services.audit_service import AuditService
+
+        if "ADMIN" not in actor_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only ADMIN roles may publish official advisories",
+            )
+
+        title_clean, _ = RegionalPulseService.sanitize_outbreak_language(data.advisory_title)
+        body_clean, _ = RegionalPulseService.sanitize_outbreak_language(data.advisory_body)
+        action_clean, _ = RegionalPulseService.sanitize_outbreak_language(data.recommended_action)
+
+        advisory = OfficialAdvisory(
+            district=data.district,
+            state=data.state,
+            crop_id=data.crop_id,
+            advisory_title=title_clean.strip(),
+            advisory_body=body_clean.strip(),
+            recommended_action=action_clean.strip(),
+            source_category=data.source_category,
+            publication_status="PUBLISHED" if data.publish_immediately else "DRAFT",
+            effective_from=data.effective_from,
+            expires_at=data.expires_at,
+            issuing_agency=data.issuing_agency,
+            source_url=data.source_url,
+            gazette_id=data.gazette_id,
+            verification_doc_hash=data.verification_doc_hash,
+            published_by_user_id=actor_id if data.publish_immediately else None,
+        )
+        db.add(advisory)
+        db.flush()
+
+        AuditService.stage_activity(
+            db=db,
+            action="PUBLISH_OFFICIAL_ADVISORY",
+            resource_type="OFFICIAL_ADVISORY",
+            resource_id=advisory.id,
+            user_id=actor_id,
+            metadata={"district": advisory.district, "source_category": advisory.source_category, "status": advisory.publication_status},
+        )
+        return advisory
+
+    @staticmethod
+    def list_public_official_advisories(
+        db: Session,
+        district: Optional[str] = None,
+        crop_id: Optional[str] = None,
+    ) -> List[OfficialAdvisory]:
+        now = datetime.now(timezone.utc)
+        stmt = select(OfficialAdvisory).where(
+            OfficialAdvisory.publication_status == "PUBLISHED",
+            or_(OfficialAdvisory.effective_from.is_(None), OfficialAdvisory.effective_from <= now),
+            or_(OfficialAdvisory.expires_at.is_(None), OfficialAdvisory.expires_at > now),
+        )
+        if district:
+            stmt = stmt.where(OfficialAdvisory.district == district)
+        if crop_id:
+            stmt = stmt.where(OfficialAdvisory.crop_id == crop_id)
+        return list(db.scalars(stmt.order_by(OfficialAdvisory.created_at.desc())).all())
+
+    @staticmethod
+    def withdraw_official_advisory(
+        db: Session,
+        advisory_id: str,
+        reason: str,
+        actor_roles: List[str],
+        actor_id: str,
+    ) -> OfficialAdvisory:
+        from backend.app.services.audit_service import AuditService
+
+        if "ADMIN" not in actor_roles:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only ADMIN may withdraw official advisories")
+
+        advisory = db.scalars(
+            select(OfficialAdvisory).where(OfficialAdvisory.id == advisory_id).with_for_update()
+        ).first()
+        if not advisory:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Official advisory not found")
+        if advisory.publication_status == "WITHDRAWN":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Official advisory already withdrawn")
+
+        advisory.publication_status = "WITHDRAWN"
+        advisory.withdrawn_by_user_id = actor_id
+        advisory.withdrawn_at = datetime.now(timezone.utc)
+        advisory.withdrawal_reason = reason
+
+        AuditService.stage_activity(
+            db=db,
+            action="WITHDRAW_OFFICIAL_ADVISORY",
+            resource_type="OFFICIAL_ADVISORY",
+            resource_id=advisory.id,
+            user_id=actor_id,
+            metadata={"reason": reason},
+        )
+        return advisory
+
+    @staticmethod
+    def supersede_official_advisory(
+        db: Session,
+        advisory_id: str,
+        new_data: OfficialAdvisoryCreate,
+        actor_roles: List[str],
+        actor_id: str,
+    ) -> OfficialAdvisory:
+        from backend.app.services.audit_service import AuditService
+
+        if "ADMIN" not in actor_roles:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only ADMIN may supersede official advisories")
+
+        old_adv = db.scalars(
+            select(OfficialAdvisory).where(OfficialAdvisory.id == advisory_id).with_for_update()
+        ).first()
+        if not old_adv:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Official advisory not found")
+        if old_adv.publication_status == "SUPERSEDED":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Official advisory already superseded")
+
+        new_adv = RegionalPulseService.publish_official_advisory(db, new_data, actor_roles, actor_id)
+        old_adv.publication_status = "SUPERSEDED"
+        old_adv.superseded_by_id = new_adv.id
+
+        AuditService.stage_activity(
+            db=db,
+            action="SUPERSEDE_OFFICIAL_ADVISORY",
+            resource_type="OFFICIAL_ADVISORY",
+            resource_id=old_adv.id,
+            user_id=actor_id,
+            metadata={"superseded_by_id": new_adv.id},
+        )
+        return new_adv

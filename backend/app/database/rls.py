@@ -247,6 +247,19 @@ TABLE_CLASSIFICATION: Dict[str, Dict[str, Any]] = {
         "category": TableCategory.COMMUNITY_COLLABORATIVE,
         "public_read": False,
     },
+    "official_advisories": {
+        "category": TableCategory.SHARED_REFERENCE,
+        "access_type": "PUBLIC",
+    },
+    "expert_district_assignments": {
+        "category": TableCategory.SHARED_REFERENCE,
+        "access_type": "ADMINISTRATIVE",
+        "column": "user_id",
+    },
+    "provenance_outbox_events": {
+        "category": TableCategory.SHARED_REFERENCE,
+        "access_type": "PRIVATE_OPERATIONAL",
+    },
 }
 
 
@@ -332,7 +345,81 @@ def generate_rls_ddl(table_name: str, category: TableCategory, column_name: str 
       - At least one PERMISSIVE policy must grant access for an operation.
       - RESTRICTIVE policies combine via AND to strictly enforce tenant boundary constraints.
     """
+    if table_name == "expert_district_assignments":
+        return f"""
+-- Table: expert_district_assignments (Privileged District Authorization — Admin-Managed Write)
+ALTER TABLE expert_district_assignments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE expert_district_assignments FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS expert_district_assignments_select_policy ON expert_district_assignments;
+CREATE POLICY expert_district_assignments_select_policy ON expert_district_assignments
+    AS PERMISSIVE
+    FOR SELECT
+    TO PUBLIC
+    USING (
+        {ADMIN_BYPASS_SQL}
+        OR (
+            current_setting('app.current_user_id', true) != ''
+            AND user_id::text = current_setting('app.current_user_id', true)
+        )
+    );
+
+DROP POLICY IF EXISTS expert_district_assignments_admin_write_policy ON expert_district_assignments;
+CREATE POLICY expert_district_assignments_admin_write_policy ON expert_district_assignments
+    AS PERMISSIVE
+    FOR ALL
+    TO PUBLIC
+    USING ({ADMIN_BYPASS_SQL})
+    WITH CHECK ({ADMIN_BYPASS_SQL});
+"""
+
     if category == TableCategory.TENANT_DIRECT:
+        verifier_scope_sql = ""
+        if table_name == "farms":
+            verifier_scope_sql = """
+        OR (
+            CURRENT_USER::text = 'acrevia_verifier'
+            AND current_setting('app.verifier_signal_id', true) != ''
+            AND EXISTS (
+                SELECT 1
+                FROM public.regional_signal_evidences e
+                LEFT JOIN public.observations o
+                    ON e.evidence_type IN ('OBSERVATION_REF', 'OBSERVATION')
+                    AND o.id = e.evidence_reference_id
+                LEFT JOIN public.risk_alerts ra
+                    ON e.evidence_type IN ('RISKCAST_ALERT', 'RISK_ALERT')
+                    AND ra.id = e.evidence_reference_id
+                WHERE e.signal_id = current_setting('app.verifier_signal_id', true)
+                  AND farms.id = COALESCE(o.farm_id, ra.farm_id)
+            )
+        )"""
+        elif table_name == "observations":
+            verifier_scope_sql = """
+        OR (
+            CURRENT_USER::text = 'acrevia_verifier'
+            AND current_setting('app.verifier_signal_id', true) != ''
+            AND EXISTS (
+                SELECT 1
+                FROM public.regional_signal_evidences e
+                WHERE e.signal_id = current_setting('app.verifier_signal_id', true)
+                  AND e.evidence_type IN ('OBSERVATION_REF', 'OBSERVATION')
+                  AND e.evidence_reference_id = observations.id
+            )
+        )"""
+        elif table_name == "risk_alerts":
+            verifier_scope_sql = """
+        OR (
+            CURRENT_USER::text = 'acrevia_verifier'
+            AND current_setting('app.verifier_signal_id', true) != ''
+            AND EXISTS (
+                SELECT 1
+                FROM public.regional_signal_evidences e
+                WHERE e.signal_id = current_setting('app.verifier_signal_id', true)
+                  AND e.evidence_type IN ('RISKCAST_ALERT', 'RISK_ALERT')
+                  AND e.evidence_reference_id = risk_alerts.id
+            )
+        )"""
+
         return f"""
 -- Table: {table_name} (Direct Tenant Isolation)
 ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY;
@@ -353,7 +440,7 @@ CREATE POLICY {table_name}_tenant_isolation_policy ON {table_name}
     TO PUBLIC
     USING (
         {ADMIN_BYPASS_SQL}
-        OR {column_name}::text = current_setting('app.current_tenant_id', true)
+        OR {column_name}::text = current_setting('app.current_tenant_id', true){verifier_scope_sql}
     )
     WITH CHECK (
         {ADMIN_BYPASS_SQL}
@@ -994,6 +1081,12 @@ for tbl_name, tbl_meta in TABLE_CLASSIFICATION.items():
         can_update = False
         can_delete = False
         priv_group = "TENANT_DIRECT_APPEND_ONLY"
+    elif tbl_name == "expert_district_assignments":
+        # Experts may read their own assignments; writes require trusted assignment-management authority
+        can_insert = False
+        can_update = False
+        can_delete = False
+        priv_group = "ADMIN_ASSIGNMENT_MANAGED"
     elif cat in (TableCategory.TENANT_DIRECT, TableCategory.USER_OWNED, TableCategory.TENANT_INDIRECT):
         can_insert = True
         can_update = True
@@ -1082,4 +1175,134 @@ def generate_privilege_grants_ddl(role_name: str = "acrevia_staging_app") -> str
         lines.append(f"REVOKE TRUNCATE, REFERENCES, TRIGGER ON TABLE {tbl_name} FROM {role_name};")
 
     return "\n".join(lines)
+
+
+def generate_phase07_hardening_statements(
+    app_role: str = "acrevia_staging_app",
+    worker_role: str = "acrevia_worker",
+    verifier_role: str = "acrevia_verifier",
+    advisory_writer_role: str = "acrevia_advisory_writer",
+) -> list[str]:
+    """
+    Returns an ordered list of complete top-level SQL statements for Phase 07 hardening
+    (never split PL/pgSQL dollar-quoted function bodies on internal semicolons).
+    """
+    return [
+        "ALTER TABLE public.official_advisories ENABLE ROW LEVEL SECURITY;",
+        "ALTER TABLE public.official_advisories FORCE ROW LEVEL SECURITY;",
+        "DROP POLICY IF EXISTS official_advisories_public_read_policy ON public.official_advisories;",
+        f"""CREATE POLICY official_advisories_public_read_policy ON public.official_advisories
+    AS PERMISSIVE
+    FOR SELECT
+    TO PUBLIC
+    USING (
+        {ADMIN_BYPASS_SQL}
+        OR (
+            publication_status = 'PUBLISHED'
+            AND (effective_from IS NULL OR effective_from <= NOW())
+            AND (expires_at IS NULL OR expires_at > NOW())
+        )
+    );""",
+        "DROP POLICY IF EXISTS official_advisories_writer_policy ON public.official_advisories;",
+        f"""CREATE POLICY official_advisories_writer_policy ON public.official_advisories
+    AS PERMISSIVE
+    FOR ALL
+    TO {advisory_writer_role}
+    USING (true)
+    WITH CHECK (true);""",
+        f"REVOKE ALL ON TABLE public.official_advisories FROM PUBLIC, {app_role};",
+        f"""GRANT SELECT (
+    id, district, state, crop_id, advisory_title, advisory_body,
+    recommended_action, source_category, publication_status,
+    effective_from, expires_at, issuing_agency, source_url, gazette_id, created_at
+) ON TABLE public.official_advisories TO {app_role};""",
+        f"GRANT SELECT, INSERT, UPDATE ON TABLE public.official_advisories TO {advisory_writer_role};",
+        f"REVOKE DELETE ON TABLE public.regional_signals FROM {app_role}, {worker_role};",
+        f"REVOKE UPDATE, DELETE ON TABLE public.regional_signal_evidences FROM {app_role}, {worker_role};",
+        """CREATE OR REPLACE FUNCTION public.prevent_regional_signal_evidence_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION 'regional_signal_evidences is append-only; UPDATE and DELETE are prohibited';
+END;
+$$;""",
+        "DROP TRIGGER IF EXISTS trg_regional_signal_evidences_append_only ON public.regional_signal_evidences;",
+        """CREATE TRIGGER trg_regional_signal_evidences_append_only
+    BEFORE UPDATE OR DELETE ON public.regional_signal_evidences
+    FOR EACH ROW
+    EXECUTE FUNCTION public.prevent_regional_signal_evidence_mutation();""",
+        f"REVOKE ALL ON TABLE public.regional_signals, public.regional_signal_evidences, public.observations, public.risk_alerts, public.farms FROM {verifier_role};",
+        f"GRANT SELECT ON TABLE public.regional_signals, public.regional_signal_evidences, public.observations, public.risk_alerts, public.farms TO {verifier_role};",
+        """CREATE OR REPLACE FUNCTION public.verify_regional_signal_provenance(p_signal_id VARCHAR(36))
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_distinct_farms INTEGER := 0;
+    v_district VARCHAR(100);
+    v_start DATE;
+    v_end DATE;
+BEGIN
+    IF CURRENT_USER::text <> 'acrevia_verifier' THEN
+        RAISE EXCEPTION 'verify_regional_signal_provenance must execute under acrevia_verifier ownership';
+    END IF;
+
+    PERFORM set_config('app.verifier_signal_id', p_signal_id, true);
+
+    SELECT district, observed_start_date, observed_end_date
+    INTO v_district, v_start, v_end
+    FROM public.regional_signals
+    WHERE id = p_signal_id;
+
+    IF NOT FOUND THEN
+        RETURN 0;
+    END IF;
+
+    SELECT COUNT(DISTINCT f.id)
+    INTO v_distinct_farms
+    FROM public.regional_signal_evidences e
+    LEFT JOIN public.observations o
+        ON e.evidence_type IN ('OBSERVATION_REF', 'OBSERVATION')
+        AND o.id = e.evidence_reference_id
+        AND (o.created_at IS NULL OR (o.created_at::date >= v_start AND o.created_at::date <= v_end))
+    LEFT JOIN public.risk_alerts ra
+        ON e.evidence_type IN ('RISKCAST_ALERT', 'RISK_ALERT')
+        AND ra.id = e.evidence_reference_id
+        AND (ra.created_at IS NULL OR (ra.created_at::date >= v_start AND ra.created_at::date <= v_end))
+    JOIN public.farms f
+        ON f.id = COALESCE(o.farm_id, ra.farm_id)
+    WHERE e.signal_id = p_signal_id
+      AND f.is_archived = FALSE
+      AND LOWER(TRIM(f.district)) = LOWER(TRIM(v_district));
+
+    RETURN COALESCE(v_distinct_farms, 0);
+END;
+$$;""",
+        f"ALTER FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) OWNER TO {verifier_role};",
+        "REVOKE ALL ON FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) FROM PUBLIC;",
+        f"GRANT EXECUTE ON FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) TO {worker_role};",
+    ]
+
+
+def generate_phase07_hardening_ddl(
+    app_role: str = "acrevia_staging_app",
+    worker_role: str = "acrevia_worker",
+    verifier_role: str = "acrevia_verifier",
+    advisory_writer_role: str = "acrevia_advisory_writer",
+) -> str:
+    """
+    Generates Phase 07 security hardening DDL as a combined string.
+    Prefer generate_phase07_hardening_statements() when executing individual statements.
+    """
+    return "\n\n".join(
+        generate_phase07_hardening_statements(
+            app_role=app_role,
+            worker_role=worker_role,
+            verifier_role=verifier_role,
+            advisory_writer_role=advisory_writer_role,
+        )
+    )
 

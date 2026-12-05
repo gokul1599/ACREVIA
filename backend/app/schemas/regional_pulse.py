@@ -54,6 +54,61 @@ class RegionalSignalRecoverRequest(BaseModel):
     reason: Optional[str] = Field(None, max_length=500, description="Justification or evidence notes for signal recovery")
 
 
+class RegionalSignalReviewRequest(BaseModel):
+    decision: str = Field(..., pattern="^(APPROVE|REJECT)$", description="APPROVE or REJECT")
+    review_notes: Optional[str] = Field(None, max_length=1000)
+
+
+class OfficialAdvisoryCreate(BaseModel):
+    district: str
+    state: str = "Telangana"
+    crop_id: Optional[str] = None
+    advisory_title: str = Field(..., max_length=200)
+    advisory_body: str
+    recommended_action: str
+    source_category: str = "PLATFORM_ADMINISTRATOR_BROADCAST"
+    effective_from: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+    issuing_agency: Optional[str] = Field(None, max_length=150)
+    source_url: Optional[str] = Field(None, max_length=500)
+    gazette_id: Optional[str] = Field(None, max_length=100)
+    verification_doc_hash: Optional[str] = Field(None, max_length=128)
+    publish_immediately: bool = True
+
+
+class OfficialAdvisoryWithdrawRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=500)
+
+
+class OfficialAdvisoryPublicResponse(BaseModel):
+    """Stripped public projection DTO: excludes internal authoring/audit user IDs."""
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+    id: str
+    district: str
+    state: str
+    crop_id: Optional[str] = None
+    advisory_title: str
+    advisory_body: str
+    recommended_action: str
+    source_category: str
+    publication_status: str
+    effective_from: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+    issuing_agency: Optional[str] = None
+    source_url: Optional[str] = None
+    gazette_id: Optional[str] = None
+    created_at: datetime
+
+
+class OfficialAdvisoryAdminResponse(OfficialAdvisoryPublicResponse):
+    published_by_user_id: Optional[str] = None
+    withdrawn_by_user_id: Optional[str] = None
+    withdrawn_at: Optional[datetime] = None
+    withdrawal_reason: Optional[str] = None
+    superseded_by_id: Optional[str] = None
+
+
 class RegionalSignalResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 

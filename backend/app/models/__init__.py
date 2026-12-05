@@ -23,7 +23,7 @@ from backend.app.models.weather_data import WeatherData
 from backend.app.models.risk_rule import RiskRule
 from backend.app.models.risk_assessment import RiskAssessmentRecord
 from backend.app.models.risk_alert import RiskAlert
-from backend.app.models.expert_profile import ExpertProfile
+from backend.app.models.expert_profile import ExpertProfile, ExpertDistrictAssignment
 from backend.app.models.expert_case import ExpertReviewCase
 from backend.app.models.expert_assessment import ExpertAssessment, ExpertAssessmentRevision
 from backend.app.models.intervention import InterventionRecord, OutcomeObservation
@@ -58,7 +58,12 @@ from backend.app.models.commons_contribution import KnowledgeContribution, Contr
 from backend.app.models.collective import AgriculturalOrganization, OrganizationMembership, CollectiveActivity
 from backend.app.models.research_hub import ResearchProject, ResearchConsent, DatasetContribution, AnnotationTask, AnnotationRecord
 from backend.app.models.extension_learning import LearningResource, TrainingEvent, EventRegistration, LearningFeedback
-from backend.app.models.regional_pulse import RegionalSignal, RegionalSignalEvidence
+from backend.app.models.regional_pulse import (
+    RegionalSignal,
+    RegionalSignalEvidence,
+    OfficialAdvisory,
+    ProvenanceOutboxEvent,
+)
 
 # Stage 13 Models (Soil Health, Water Intelligence, Climate Resilience, Nutrient Governance & Sustainability)
 from backend.app.models.soil_health import SoilProfile, SoilSample, SoilTestResult
@@ -130,6 +135,7 @@ __all__ = [
     "RiskAssessmentRecord",
     "RiskAlert",
     "ExpertProfile",
+    "ExpertDistrictAssignment",
     "ExpertReviewCase",
     "ExpertAssessment",
     "ExpertAssessmentRevision",
@@ -203,6 +209,8 @@ __all__ = [
     "LearningFeedback",
     "RegionalSignal",
     "RegionalSignalEvidence",
+    "OfficialAdvisory",
+    "ProvenanceOutboxEvent",
     # Stage 13 exports
     "SoilProfile",
     "SoilSample",

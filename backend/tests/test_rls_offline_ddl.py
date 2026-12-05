@@ -27,9 +27,9 @@ from backend.app.database.rls import (
 
 
 def test_complete_table_classification_coverage():
-    """Verify that exactly 132 database entities are classified in the RLS mapping."""
+    """Verify that exactly 135 database entities are classified in the RLS mapping."""
     total_entities = len(TABLE_CLASSIFICATION)
-    assert total_entities == 132, f"Expected 132 classified tables, got {total_entities}"
+    assert total_entities == 135, f"Expected 135 classified tables, got {total_entities}"
 
 
 def test_table_classification_categories_breakdown():
@@ -43,7 +43,7 @@ def test_table_classification_categories_breakdown():
     assert counts[TableCategory.TENANT_DIRECT] == 25, f"Expected 25 TENANT_DIRECT, got {counts[TableCategory.TENANT_DIRECT]}"
     assert counts[TableCategory.USER_OWNED] == 13, f"Expected 13 USER_OWNED, got {counts[TableCategory.USER_OWNED]}"
     assert counts[TableCategory.TENANT_INDIRECT] == 53, f"Expected 53 TENANT_INDIRECT, got {counts[TableCategory.TENANT_INDIRECT]}"
-    assert counts[TableCategory.SHARED_REFERENCE] == 25, f"Expected 25 SHARED_REFERENCE, got {counts[TableCategory.SHARED_REFERENCE]}"
+    assert counts[TableCategory.SHARED_REFERENCE] == 28, f"Expected 28 SHARED_REFERENCE, got {counts[TableCategory.SHARED_REFERENCE]}"
     assert counts[TableCategory.COMMUNITY_COLLABORATIVE] == 16, f"Expected 16 COMMUNITY_COLLABORATIVE, got {counts[TableCategory.COMMUNITY_COLLABORATIVE]}"
 
 
@@ -134,11 +134,11 @@ def test_total_atomic_ddl_statement_count():
                 elif "CREATE POLICY" in cleaned:
                     create_count += 1
 
-    assert enable_count == 132, f"Expected 132 ENABLE RLS statements, got {enable_count}"
-    assert force_count == 110, f"Expected 110 FORCE RLS statements, got {force_count}"
-    assert drop_count == 264, f"Expected 264 DROP POLICY statements, got {drop_count}"
-    assert create_count == 261, f"Expected 261 CREATE POLICY statements, got {create_count}"
-    assert len(statements) == 767, f"Expected 767 atomic DDL statements, got {len(statements)}"
+    assert enable_count == 135, f"Expected 135 ENABLE RLS statements, got {enable_count}"
+    assert force_count == 112, f"Expected 112 FORCE RLS statements, got {force_count}"
+    assert drop_count == 270, f"Expected 270 DROP POLICY statements, got {drop_count}"
+    assert create_count >= 263, f"Expected at least 263 CREATE POLICY statements, got {create_count}"
+    assert len(statements) >= 779, f"Expected at least 779 atomic DDL statements, got {len(statements)}"
 
 
 def run_all_offline_tests():

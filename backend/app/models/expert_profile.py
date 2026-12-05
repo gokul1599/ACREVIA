@@ -38,3 +38,28 @@ class ExpertProfile(Base, TimestampMixin):
     # Relationships
     user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
     verifier: Mapped[Optional["User"]] = relationship("User", foreign_keys=[verified_by_user_id])
+
+
+class ExpertDistrictAssignment(Base, TimestampMixin):
+    """
+    Normalized district authority table replacing legacy districts_covered_json.
+    """
+    __tablename__ = "expert_district_assignments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    expert_profile_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("expert_profiles.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    district: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
+    state: Mapped[str] = mapped_column(String(100), default="Telangana", nullable=False)
+    is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
+    assigned_by_user_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    __table_args__ = (
+        Index("uq_expert_user_district", "user_id", "district", unique=True),
+    )

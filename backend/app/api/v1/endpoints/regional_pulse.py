@@ -14,6 +14,11 @@ from backend.app.schemas.regional_pulse import (
     RegionalSignalCreate,
     RegionalSignalResponse,
     RegionalSignalRecoverRequest,
+    RegionalSignalReviewRequest,
+    OfficialAdvisoryCreate,
+    OfficialAdvisoryPublicResponse,
+    OfficialAdvisoryAdminResponse,
+    OfficialAdvisoryWithdrawRequest,
 )
 from backend.app.security.dependencies import get_current_user, require_roles
 from backend.app.security.permissions import SystemRole
@@ -183,3 +188,108 @@ def recover_signal(
         )
 
     return RegionalSignalResponse.model_validate(recovered)
+
+
+@router.post("/signals/{signal_id}/review", response_model=RegionalSignalResponse, status_code=status.HTTP_200_OK)
+def review_signal(
+    signal_id: str,
+    payload: RegionalSignalReviewRequest,
+    current_user: User = Depends(require_roles(SystemRole.ADMIN.value, SystemRole.AGRICULTURAL_EXPERT.value)),
+    db: Session = Depends(get_db),
+):
+    """D-03 Option C (EXP-AUTH-01): Independent agronomic peer review endpoint."""
+    user_roles = [r.id for r in current_user.roles]
+    reviewed = RegionalPulseService.review_signal(
+        db,
+        signal_id=signal_id,
+        reviewer_id=current_user.id,
+        actor_roles=user_roles,
+        decision=payload.decision,
+        review_notes=payload.review_notes,
+    )
+    try:
+        db.commit()
+        db.refresh(reviewed)
+    except Exception as exc:
+        db.rollback()
+        logger.error("Failed to commit regional signal review: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database transaction failure during regional signal review",
+        )
+    return RegionalSignalResponse.model_validate(reviewed)
+
+
+@router.post("/advisories", response_model=OfficialAdvisoryAdminResponse, status_code=status.HTTP_201_CREATED)
+def publish_advisory(
+    data: OfficialAdvisoryCreate,
+    current_user: User = Depends(require_roles(SystemRole.ADMIN.value)),
+    db: Session = Depends(get_db),
+):
+    """D-01 Option B: Publish zero-telemetry advisory into official_advisories."""
+    user_roles = [r.id for r in current_user.roles]
+    advisory = RegionalPulseService.publish_official_advisory(
+        db, data=data, actor_roles=user_roles, actor_id=current_user.id
+    )
+    try:
+        db.commit()
+        db.refresh(advisory)
+    except Exception as exc:
+        db.rollback()
+        logger.error("Failed to commit official advisory: %s", exc)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database transaction failure")
+    return OfficialAdvisoryAdminResponse.model_validate(advisory)
+
+
+@router.get("/advisories", response_model=List[OfficialAdvisoryPublicResponse], status_code=status.HTTP_200_OK)
+def list_advisories(
+    district: Optional[str] = Query(None),
+    crop_id: Optional[str] = Query(None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """D-01 Option B: Public/farmer read endpoint returning stripped OfficialAdvisoryPublicResponse."""
+    advisories = RegionalPulseService.list_public_official_advisories(db, district=district, crop_id=crop_id)
+    return [OfficialAdvisoryPublicResponse.model_validate(a) for a in advisories]
+
+
+@router.post("/advisories/{advisory_id}/withdraw", response_model=OfficialAdvisoryAdminResponse, status_code=status.HTTP_200_OK)
+def withdraw_advisory(
+    advisory_id: str,
+    payload: OfficialAdvisoryWithdrawRequest,
+    current_user: User = Depends(require_roles(SystemRole.ADMIN.value)),
+    db: Session = Depends(get_db),
+):
+    user_roles = [r.id for r in current_user.roles]
+    advisory = RegionalPulseService.withdraw_official_advisory(
+        db, advisory_id=advisory_id, reason=payload.reason, actor_roles=user_roles, actor_id=current_user.id
+    )
+    try:
+        db.commit()
+        db.refresh(advisory)
+    except Exception as exc:
+        db.rollback()
+        logger.error("Failed to commit advisory withdrawal: %s", exc)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database transaction failure")
+    return OfficialAdvisoryAdminResponse.model_validate(advisory)
+
+
+@router.post("/advisories/{advisory_id}/supersede", response_model=OfficialAdvisoryAdminResponse, status_code=status.HTTP_201_CREATED)
+def supersede_advisory(
+    advisory_id: str,
+    data: OfficialAdvisoryCreate,
+    current_user: User = Depends(require_roles(SystemRole.ADMIN.value)),
+    db: Session = Depends(get_db),
+):
+    user_roles = [r.id for r in current_user.roles]
+    new_advisory = RegionalPulseService.supersede_official_advisory(
+        db, advisory_id=advisory_id, new_data=data, actor_roles=user_roles, actor_id=current_user.id
+    )
+    try:
+        db.commit()
+        db.refresh(new_advisory)
+    except Exception as exc:
+        db.rollback()
+        logger.error("Failed to commit advisory supersession: %s", exc)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Database transaction failure")
+    return OfficialAdvisoryAdminResponse.model_validate(new_advisory)

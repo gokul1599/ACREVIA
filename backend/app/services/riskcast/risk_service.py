@@ -127,6 +127,15 @@ class RiskCastService:
                     deduplication_key=dedup_key
                 )
                 db.add(alert)
+                db.flush()
+                from backend.app.services.regional_pulse_service import RegionalPulseService
+                RegionalPulseService.stage_provenance_outbox_event(
+                    db=db,
+                    entity_type="RISK_ALERT",
+                    entity_id=alert.id,
+                    event_type="RISK_ALERT_CREATED",
+                    district=farm.district,
+                )
                 db.commit()
 
         return assessment
@@ -272,6 +281,13 @@ class RiskCastService:
 
         alert.is_acknowledged = True
         alert.acknowledged_at = datetime.now(timezone.utc)
+        from backend.app.services.regional_pulse_service import RegionalPulseService
+        RegionalPulseService.stage_provenance_outbox_event(
+            db=db,
+            entity_type="RISK_ALERT",
+            entity_id=alert.id,
+            event_type="RISK_ALERT_ACKNOWLEDGED",
+        )
         db.commit()
         db.refresh(alert)
         return alert
@@ -286,6 +302,13 @@ class RiskCastService:
 
         alert.is_dismissed = True
         alert.dismissed_at = datetime.now(timezone.utc)
+        from backend.app.services.regional_pulse_service import RegionalPulseService
+        RegionalPulseService.stage_provenance_outbox_event(
+            db=db,
+            entity_type="RISK_ALERT",
+            entity_id=alert.id,
+            event_type="RISK_ALERT_DISMISSED",
+        )
         db.commit()
         db.refresh(alert)
         return alert

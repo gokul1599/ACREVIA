@@ -31,14 +31,22 @@ from backend.app.security.dependencies import verify_farm_access, get_current_us
 # =============================================================================
 
 def test_complete_table_classification_coverage():
-    """Verify that every single registered SQLAlchemy model is classified."""
+    """Verify exact equality across SQLAlchemy metadata, TABLE_CLASSIFICATION, and PRIVILEGE_CROSSWALK."""
+    from backend.app.database.rls import PRIVILEGE_CROSSWALK
+
     all_tables = set(Base.metadata.tables.keys())
     classified_tables = set(TABLE_CLASSIFICATION.keys())
+    crosswalk_tables = set(PRIVILEGE_CROSSWALK.keys())
 
-    assert len(all_tables) == 132, f"Expected 132 tables in metadata, found {len(all_tables)}"
+    assert len(all_tables) == 135, f"Expected 135 tables in metadata, found {len(all_tables)}"
     assert classified_tables == all_tables, (
         f"Missing tables from RLS classification: {all_tables - classified_tables}"
     )
+    assert crosswalk_tables == all_tables, (
+        f"Missing tables from PRIVILEGE_CROSSWALK: {all_tables - crosswalk_tables}"
+    )
+    for required_tbl in ("official_advisories", "expert_district_assignments", "provenance_outbox_events"):
+        assert required_tbl in all_tables
 
 
 def test_table_classification_categories():
