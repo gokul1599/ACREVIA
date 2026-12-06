@@ -182,7 +182,16 @@ class ConnectService:
             )
 
         user_role_ids = [r.id for r in user.roles]
-        is_expert = "AGRICULTURAL_EXPERT" in user_role_ids or "ADMIN" in user_role_ids
+        is_expert = False
+        if "ADMIN" in user_role_ids:
+            is_expert = True
+        elif "AGRICULTURAL_EXPERT" in user_role_ids:
+            from backend.app.security.dependencies import verify_approved_expert
+            try:
+                verify_approved_expert(db, user.id, user_role_ids)
+                is_expert = True
+            except Exception:
+                is_expert = False
 
         comment = CommunityComment(
             post_id=post_id,

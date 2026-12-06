@@ -4,6 +4,7 @@ Enterprise-grade settings management with environment variable overrides.
 """
 
 import os
+import sys
 from pathlib import Path
 from typing import List, Optional
 from pydantic import BaseModel, Field, model_validator
@@ -24,7 +25,13 @@ class Settings(BaseModel):
     PROJECT_TITLE: str = "ACREVIA — Agricultural Intelligence Platform"
     PROJECT_VERSION: str = "1.0.0"
     API_V1_PREFIX: str = "/api/v1"
-    ENVIRONMENT: str = Field(default_factory=lambda: os.getenv("ACREVIA_ENV", "development"))
+    ENVIRONMENT: str = Field(
+        default_factory=lambda: (
+            os.getenv("ACREVIA_ENV")
+            if os.getenv("ACREVIA_ENV") is not None
+            else ("test" if ("pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST")) else "")
+        )
+    )
     DEBUG: bool = Field(default_factory=lambda: os.getenv("ACREVIA_DEBUG", "false").lower() == "true")
 
     # Network Gateway

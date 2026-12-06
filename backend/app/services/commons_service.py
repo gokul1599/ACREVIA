@@ -107,13 +107,10 @@ class CommonsService:
         expert_user: User,
         data: ContributionReviewCreate,
     ) -> ContributionReview:
-        # Verify user is an agricultural expert or admin
+        # Verify user is an APPROVED agricultural expert or admin
+        from backend.app.security.dependencies import verify_approved_expert
         user_roles = [r.id for r in expert_user.roles]
-        if "AGRICULTURAL_EXPERT" not in user_roles and "ADMIN" not in user_roles:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only verified agricultural experts or administrators can review knowledge contributions",
-            )
+        verify_approved_expert(db, expert_user.id, user_roles)
 
         contribution = db.scalars(
             select(KnowledgeContribution).where(KnowledgeContribution.id == contribution_id)
@@ -200,12 +197,9 @@ class CommonsService:
         contribution_id: str,
         admin_or_expert_user: User,
     ) -> KnowledgeContribution:
+        from backend.app.security.dependencies import verify_approved_expert
         user_roles = [r.id for r in admin_or_expert_user.roles]
-        if "ADMIN" not in user_roles and "AGRICULTURAL_EXPERT" not in user_roles:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only administrators or verified agricultural experts can ingest contributions into KrishiBrain",
-            )
+        verify_approved_expert(db, admin_or_expert_user.id, user_roles)
 
         contribution = CommonsService.get_contribution(db, contribution_id)
         if not contribution:

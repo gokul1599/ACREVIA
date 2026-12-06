@@ -149,6 +149,8 @@ def downgrade() -> None:
     """
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
+        op.execute(sa.text("DROP TRIGGER IF EXISTS trg_audit_logs_append_only ON public.audit_logs;"))
+        op.execute(sa.text("DROP FUNCTION IF EXISTS public.prevent_audit_log_mutation();"))
         op.execute(sa.text("DROP TRIGGER IF EXISTS trg_regional_signal_evidences_append_only ON public.regional_signal_evidences;"))
         op.execute(sa.text("DROP FUNCTION IF EXISTS public.prevent_regional_signal_evidence_mutation();"))
         op.execute(sa.text("DROP FUNCTION IF EXISTS public.verify_regional_signal_provenance(VARCHAR(36));"))

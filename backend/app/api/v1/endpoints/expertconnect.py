@@ -199,7 +199,9 @@ def claim_case(
     """
     Certified expert claims a queued case atomically.
     """
-    case = ExpertConnectService.claim_case(case_id=case_id, expert_user=current_user, db=db)
+    case = ExpertConnectService.claim_case(
+        case_id=case_id, expert_user=current_user, db=db, auto_commit=True
+    )
     farm = case.farm
     return ExpertCaseItemResponse(
         id=case.id,

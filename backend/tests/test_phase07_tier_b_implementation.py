@@ -58,7 +58,7 @@ def _create_user(db, user_id: str, email: str, role_id: str = "FARMER") -> User:
     if not role:
         role = Role(id=role_id, description=role_id)
         db.add(role)
-    user = User(id=user_id, email=email, full_name=email, password_hash="x", is_active=True)
+    user = User(id=user_id, phone=user_id, email=email, full_name=email, hashed_password="x", is_active=True)
     user.roles.append(role)
     db.add(user)
     db.flush()
@@ -261,14 +261,15 @@ def test_hardening_statements_intact_plpgsql_and_balanced_dollars():
     assert all(s.strip() for s in stmts)
 
     fn_stmts = [s for s in stmts if "CREATE OR REPLACE FUNCTION" in s]
-    assert len(fn_stmts) == 2
+    assert len(fn_stmts) == 3
     for fn in fn_stmts:
         assert fn.count("$$") == 2
         assert ";" in fn.split("$$")[1]  # internal semicolons preserved intact
 
     trg_stmts = [s for s in stmts if "CREATE TRIGGER" in s]
-    assert len(trg_stmts) == 1
+    assert len(trg_stmts) == 2
     assert "trg_regional_signal_evidences_append_only" in trg_stmts[0]
+    assert "trg_audit_logs_append_only" in trg_stmts[1]
 
 
 def test_verifier_security_and_restrictive_rls_scope():
@@ -359,3 +360,598 @@ def test_migration_b219a411c87e_role_prereq_and_no_naive_split():
     src = mig_path.read_text(encoding="utf-8")
     assert "generate_phase07_hardening_statements()" in src
     assert 'generate_phase07_hardening_ddl()' not in src
+
+
+def test_user_roles_not_self_writable_and_public_registration_farmer_only():
+    assert TABLE_CLASSIFICATION["user_roles"]["category"] != TableCategory.USER_OWNED
+    priv = PRIVILEGE_CROSSWALK["user_roles"]
+    assert priv["SELECT"] is True
+    assert priv["INSERT"] is False
+    assert priv["UPDATE"] is False
+    assert priv["DELETE"] is False
+
+    ddl = generate_rls_ddl("user_roles", TableCategory.SHARED_REFERENCE, "user_id")
+    assert "user_roles_admin_write_policy" in ddl
+    assert "SESSION_USER::text IN ('neondb_owner', 'acrevia_admin')" in ddl
+
+    from backend.app.services.auth_service import AuthService
+    from backend.app.schemas.auth import UserRegisterRequest
+    from backend.app.core.exceptions import AuthorizationException
+
+    for bad_role in ("AGRICULTURAL_EXPERT", "RESEARCHER"):
+        req = UserRegisterRequest(
+            phone="9876543210",
+            full_name="Test User",
+            password="StrongPassword123",
+            role=bad_role,
+        )
+        with pytest.raises(AuthorizationException):
+            AuthService.register_user(None, req)
+
+    ts_reg = Path("frontend/app/api/v1/auth/register/route.ts").read_text(encoding="utf-8")
+    assert 'if (role !== "FARMER")' in ts_reg
+    assert "status: 403" in ts_reg
+
+
+def test_audit_logs_append_only_ddl_and_trigger():
+    stmts = generate_phase07_hardening_statements()
+    joined = "\n".join(stmts)
+    assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.audit_logs FROM PUBLIC, acrevia_staging_app, acrevia_worker, acrevia_verifier, acrevia_advisory_writer;" in joined
+    assert "GRANT SELECT, INSERT ON TABLE public.audit_logs TO acrevia_staging_app;" in joined
+    assert "CREATE OR REPLACE FUNCTION public.prevent_audit_log_mutation()" in joined
+    assert "trg_audit_logs_append_only" in joined
+    assert "BEFORE UPDATE OR DELETE ON public.audit_logs" in joined
+
+
+def test_config_rejects_missing_environment_when_not_pytest(monkeypatch):
+    with pytest.raises(ValueError):
+        Settings(ENVIRONMENT="")
+    monkeypatch.delenv("ACREVIA_ENV", raising=False)
+    # Explicit development continues to work
+    dev = Settings(ENVIRONMENT="development")
+    assert dev.ENVIRONMENT == "development"
+
+
+def test_outbox_consumer_retries_dead_letter_and_idempotency(monkeypatch):
+    from unittest.mock import MagicMock
+    from contextlib import nullcontext
+
+    ev = ProvenanceOutboxEvent(
+        id="ev-1",
+        entity_type="OBSERVATION",
+        entity_id="obs-1",
+        event_type="OBSERVATION_CREATED",
+        idempotency_key="k-1",
+        status="PENDING",
+        attempts=0,
+    )
+
+    mock_db = MagicMock()
+    mock_db.get_bind.return_value = None
+    mock_db.begin_nested.side_effect = lambda: nullcontext()
+    mock_db.scalars.side_effect = [
+        MagicMock(all=lambda: [ev]),
+        MagicMock(all=lambda: ["sig-1"]),
+    ]
+
+    called_signals = []
+    monkeypatch.setattr(
+        RegionalPulseService,
+        "revalidate_signal_provenance",
+        staticmethod(lambda db, sid: called_signals.append(sid) or True),
+    )
+
+    stats = RegionalPulseService.process_provenance_outbox(mock_db, batch_size=50, max_attempts=3)
+    assert stats == {"claimed": 1, "processed": 1, "retried": 0, "dead_lettered": 0}
+    assert ev.status == "PROCESSED"
+    assert ev.attempts == 1
+    assert ev.processed_at is not None
+    assert called_signals == ["sig-1"]
+    mock_db.commit.assert_not_called()
+
+    # Failure path transitions to DEAD_LETTER at max_attempts=3
+    ev_fail = ProvenanceOutboxEvent(
+        id="ev-2",
+        entity_type="OBSERVATION",
+        entity_id="obs-2",
+        event_type="OBSERVATION_CREATED",
+        idempotency_key="k-2",
+        status="PENDING",
+        attempts=2,
+    )
+    mock_db2 = MagicMock()
+    mock_db2.get_bind.return_value = None
+    mock_db2.begin_nested.side_effect = lambda: nullcontext()
+    mock_db2.scalars.side_effect = [
+        MagicMock(all=lambda: [ev_fail]),
+        MagicMock(all=lambda: ["sig-2"]),
+    ]
+    monkeypatch.setattr(
+        RegionalPulseService,
+        "revalidate_signal_provenance",
+        staticmethod(lambda db, sid: (_ for _ in ()).throw(RuntimeError("db failure"))),
+    )
+    stats_fail = RegionalPulseService.process_provenance_outbox(mock_db2, batch_size=50, max_attempts=3)
+    assert stats_fail == {"claimed": 1, "processed": 0, "retried": 0, "dead_lettered": 1}
+    assert ev_fail.status == "DEAD_LETTER"
+    assert ev_fail.attempts == 3
+    assert "db failure" in ev_fail.last_error
+
+
+def test_verify_approved_expert_accreditation_and_district_guard():
+    from unittest.mock import MagicMock
+    from backend.app.security.dependencies import verify_approved_expert
+
+    # Admin bypasses profile/district checks
+    mock_db_admin = MagicMock()
+    verify_approved_expert(mock_db_admin, "admin-1", ["ADMIN"], district="Warangal")
+
+    # Pending/rejected/revoked expert rejected
+    for bad_status in ("APPLICATION_SUBMITTED", "UNDER_REVIEW", "REJECTED", "SUSPENDED", "REVOKED"):
+        mock_db = MagicMock()
+        mock_db.scalars.return_value.first.return_value = ExpertProfile(
+            id="p-1",
+            user_id="exp-1",
+            highest_degree="M.Sc.",
+            institution="PJTSAU",
+            verification_status=bad_status,
+        )
+        with pytest.raises(HTTPException) as exc:
+            verify_approved_expert(mock_db, "exp-1", ["AGRICULTURAL_EXPERT"])
+        assert exc.value.status_code == 403
+
+    # Approved expert without district assignment rejected when district is required
+    mock_db_no_dist = MagicMock()
+    mock_db_no_dist.scalars.side_effect = [
+        MagicMock(first=lambda: ExpertProfile(
+            id="p-1", user_id="exp-1", highest_degree="M.Sc.", institution="PJTSAU", verification_status="APPROVED"
+        )),
+        MagicMock(first=lambda: None),
+    ]
+    with pytest.raises(HTTPException) as exc_dist:
+        verify_approved_expert(mock_db_no_dist, "exp-1", ["AGRICULTURAL_EXPERT"], district="Khammam")
+    assert exc_dist.value.status_code == 403
+
+    # Approved expert with matching active district assignment allowed
+    mock_db_ok = MagicMock()
+    mock_db_ok.scalars.side_effect = [
+        MagicMock(first=lambda: ExpertProfile(
+            id="p-1", user_id="exp-1", highest_degree="M.Sc.", institution="PJTSAU", verification_status="APPROVED"
+        )),
+        MagicMock(first=lambda: ExpertDistrictAssignment(
+            id="a-1", expert_profile_id="p-1", user_id="exp-1", district="Warangal", is_active=True
+        )),
+    ]
+    verify_approved_expert(mock_db_ok, "exp-1", ["AGRICULTURAL_EXPERT"], district="Warangal")
+
+    # Non-expert role rejected
+    with pytest.raises(HTTPException) as exc_role:
+        verify_approved_expert(MagicMock(), "farmer-1", ["FARMER"])
+    assert exc_role.value.status_code == 403
+
+
+def test_expertconnect_claim_case_atomic_and_idempotent():
+    from unittest.mock import MagicMock
+    from backend.app.models.expert_case import ExpertReviewCase
+    from backend.app.services.expertconnect.expert_service import ExpertConnectService
+    from backend.app.core.exceptions import ValidationException
+
+    exp1 = User(id="exp-1", email="e1@test", full_name="E1", hashed_password="x", is_active=True)
+    exp1.roles = [Role(id="AGRICULTURAL_EXPERT", description="exp")]
+    exp2 = User(id="exp-2", email="e2@test", full_name="E2", hashed_password="x", is_active=True)
+    exp2.roles = [Role(id="AGRICULTURAL_EXPERT", description="exp")]
+
+    approved_prof = ExpertProfile(id="p1", user_id="exp-1", highest_degree="M.Sc.", institution="PJTSAU", verification_status="APPROVED")
+
+    # 1. First claim succeeds (rowcount == 1)
+    case_queued = ExpertReviewCase(id="case-1", observation_id="obs-1", farm_id="f1", crop_id="cotton", status="QUEUED", assigned_expert_id=None)
+    db1 = MagicMock()
+    db1.scalars.return_value.first.return_value = approved_prof
+    db1.get.return_value = case_queued
+    db1.execute.return_value = MagicMock(rowcount=1)
+    claimed = ExpertConnectService.claim_case("case-1", exp1, db1, auto_commit=False)
+    assert claimed is case_queued
+    db1.flush.assert_called_once()
+    db1.commit.assert_not_called()
+
+    # 2. Same-expert retry is idempotent
+    case_assigned = ExpertReviewCase(id="case-1", observation_id="obs-1", farm_id="f1", crop_id="cotton", status="ASSIGNED", assigned_expert_id="exp-1")
+    db_retry = MagicMock()
+    db_retry.scalars.return_value.first.return_value = approved_prof
+    db_retry.get.return_value = case_assigned
+    assert ExpertConnectService.claim_case("case-1", exp1, db_retry) is case_assigned
+    db_retry.execute.assert_not_called()
+
+    # 3. Concurrent loser (rowcount == 0, refreshed assigned to exp-1) raises ValidationException without overwriting
+    db_race = MagicMock()
+    db_race.scalars.return_value.first.return_value = ExpertProfile(id="p2", user_id="exp-2", highest_degree="M.Sc.", institution="PJTSAU", verification_status="APPROVED")
+    db_race.get.side_effect = [case_queued, case_assigned]
+    db_race.execute.return_value = MagicMock(rowcount=0)
+    with pytest.raises(ValidationException):
+        ExpertConnectService.claim_case("case-1", exp2, db_race)
+    assert case_assigned.assigned_expert_id == "exp-1"
+
+
+def test_diagnosis_submit_expert_review_prevents_overwrite():
+    from unittest.mock import MagicMock
+    from sqlalchemy.exc import IntegrityError
+    from backend.app.models.diagnosis import DiagnosisRequest, ExpertReview
+    from backend.app.schemas.diagnosis import ExpertReviewCreateRequest
+    from backend.app.services.diagnosis_service import DiagnosisService
+
+    exp2 = User(id="exp-2", email="e2@test", full_name="E2", hashed_password="x", is_active=True)
+    exp2.roles = [Role(id="AGRICULTURAL_EXPERT", description="exp")]
+    approved_prof = ExpertProfile(id="p2", user_id="exp-2", highest_degree="M.Sc.", institution="PJTSAU", verification_status="APPROVED")
+    diag = DiagnosisRequest(id="diag-1", observation_id="obs-1", status="COMPLETED")
+    existing_review = ExpertReview(
+        id="rev-1", diagnosis_request_id="diag-1", expert_id="exp-1", status="CONFIRMED", verified_class_id="leaf_spot"
+    )
+    req = ExpertReviewCreateRequest(status="OVERRIDDEN", verified_class_id="healthy", expert_notes="overwrite attempt")
+
+    db_dup = MagicMock()
+    db_dup.scalars.side_effect = [
+        MagicMock(first=lambda: approved_prof),
+        MagicMock(first=lambda: diag),
+        MagicMock(first=lambda: existing_review),
+    ]
+    with pytest.raises(HTTPException) as exc_dup:
+        DiagnosisService.submit_expert_review("diag-1", req, exp2, db_dup)
+    assert exc_dup.value.status_code == 409
+    assert existing_review.expert_id == "exp-1"
+    assert existing_review.status == "CONFIRMED"
+
+    # Concurrent insert IntegrityError inside savepoint maps to 409 Conflict without rolling back outer session
+    from contextlib import nullcontext
+    db_race = MagicMock()
+    db_race.scalars.side_effect = [
+        MagicMock(first=lambda: approved_prof),
+        MagicMock(first=lambda: diag),
+        MagicMock(first=lambda: None),
+    ]
+    db_race.begin_nested.side_effect = lambda: nullcontext()
+    db_race.flush.side_effect = IntegrityError("stmt", {}, Exception("unique violation"))
+    with pytest.raises(HTTPException) as exc_race:
+        DiagnosisService.submit_expert_review("diag-1", req, exp2, db_race)
+    assert exc_race.value.status_code == 409
+    db_race.rollback.assert_not_called()
+    db_race.commit.assert_not_called()
+
+
+def test_diagnosis_review_and_audit_atomic_commit_and_failure(monkeypatch):
+    from unittest.mock import MagicMock
+    from contextlib import nullcontext
+    from backend.app.models.diagnosis import DiagnosisRequest
+    from backend.app.schemas.diagnosis import ExpertReviewCreateRequest
+    from backend.app.services.diagnosis_service import DiagnosisService
+    from backend.app.services.audit_service import AuditService
+
+    exp = User(id="exp-1", email="e1@test", full_name="E1", hashed_password="x", is_active=True)
+    exp.roles = [Role(id="AGRICULTURAL_EXPERT", description="exp")]
+    approved_prof = ExpertProfile(id="p1", user_id="exp-1", highest_degree="M.Sc.", institution="PJTSAU", verification_status="APPROVED")
+    diag = DiagnosisRequest(id="diag-1", observation_id="obs-1", status="PENDING")
+    req = ExpertReviewCreateRequest(status="CONFIRMED", verified_class_id="leaf_spot", expert_notes="ok")
+
+    staged = []
+    monkeypatch.setattr(AuditService, "stage_activity", staticmethod(lambda **kw: staged.append(kw)))
+
+    db_ok = MagicMock()
+    db_ok.scalars.side_effect = [
+        MagicMock(first=lambda: approved_prof),
+        MagicMock(first=lambda: diag),
+        MagicMock(first=lambda: None),
+    ]
+    db_ok.begin_nested.side_effect = lambda: nullcontext()
+    DiagnosisService.submit_expert_review("diag-1", req, exp, db_ok, auto_commit=True)
+    assert len(staged) == 1
+    db_ok.commit.assert_called_once()
+
+    # Audit staging failure prevents commit
+    monkeypatch.setattr(AuditService, "stage_activity", staticmethod(lambda **kw: (_ for _ in ()).throw(RuntimeError("audit fail"))))
+    db_fail = MagicMock()
+    db_fail.scalars.side_effect = [
+        MagicMock(first=lambda: approved_prof),
+        MagicMock(first=lambda: diag),
+        MagicMock(first=lambda: None),
+    ]
+    db_fail.begin_nested.side_effect = lambda: nullcontext()
+    with pytest.raises(RuntimeError, match="audit fail"):
+        DiagnosisService.submit_expert_review("diag-1", req, exp, db_fail, auto_commit=True)
+    db_fail.commit.assert_not_called()
+
+
+def test_nutrient_expert_review_authorization(monkeypatch):
+    from unittest.mock import MagicMock
+    from backend.app.models.nutrient_intelligence import NutrientAssessment
+    from backend.app.schemas.nutrient_intelligence import NutrientExpertReviewRequest
+    from backend.app.services.nutrient_service import NutrientService
+
+    req = NutrientExpertReviewRequest(
+        nutrient_assessment_id="na-1",
+        review_status="APPROVED",
+        agronomist_notes="Verified.",
+    )
+
+    # FARMER rejected
+    with pytest.raises(HTTPException) as exc_farmer:
+        NutrientService.submit_expert_review(MagicMock(), "farmer-1", req, actor_roles=["FARMER"])
+    assert exc_farmer.value.status_code == 403
+
+    # Missing/unapproved expert rejected
+    for bad_status in ("APPLICATION_SUBMITTED", "REJECTED", "SUSPENDED", "REVOKED"):
+        db_bad = MagicMock()
+        db_bad.scalars.return_value.first.return_value = ExpertProfile(
+            id="p1", user_id="exp-1", highest_degree="M.Sc.", institution="PJTSAU", verification_status=bad_status
+        )
+        with pytest.raises(HTTPException) as exc_bad:
+            NutrientService.submit_expert_review(db_bad, "exp-1", req, actor_roles=["AGRICULTURAL_EXPERT"])
+        assert exc_bad.value.status_code == 403
+
+    # Approved expert succeeds
+    db_ok = MagicMock()
+    db_ok.scalars.return_value.first.return_value = ExpertProfile(
+        id="p1", user_id="exp-1", highest_degree="M.Sc.", institution="PJTSAU", verification_status="APPROVED"
+    )
+    db_ok.get.return_value = NutrientAssessment(id="na-1", soil_test_result_id="st-1", crop_id="cotton", recommended_n_kg_ha=100, recommended_p2o5_kg_ha=50, recommended_k2o_kg_ha=40)
+    review = NutrientService.submit_expert_review(db_ok, "exp-1", req, actor_roles=["AGRICULTURAL_EXPERT"])
+    assert review.expert_user_id == "exp-1"
+    db_ok.commit.assert_called_once()
+
+    # Verify router enforces require_roles
+    nutrient_src = Path("backend/app/api/v1/endpoints/nutrient.py").read_text(encoding="utf-8")
+    assert "require_roles(SystemRole.AGRICULTURAL_EXPERT.value, SystemRole.ADMIN.value)" in nutrient_src
+
+
+def test_claim_case_sets_updated_at_in_conditional_update():
+    src = Path("backend/app/services/expertconnect/expert_service.py").read_text(encoding="utf-8")
+    assert "updated_at=now_utc" in src
+    route_src = Path("backend/app/api/v1/endpoints/expertconnect.py").read_text(encoding="utf-8")
+    assert "auto_commit=True" in route_src
+
+
+def test_review_signal_source_version_rollback_and_session_isolation(tmp_path):
+    """
+    [SQLITE_UNIT] Proves RegionalPulseService.review_signal():
+    1. Increments source_version consistently (1 -> 2) and flushes to transaction.
+    2. Outer rollback restores UNVALIDATED_OBSERVATION and source_version=1.
+    3. A separate Session/connection sees only committed state (never uncommitted review changes).
+    4. A flush exception does not leave the session in a falsely committed state.
+    """
+    from unittest.mock import patch
+    from sqlalchemy.orm import sessionmaker
+    engine = create_engine(f"sqlite:///{tmp_path / 'review_iso.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+    with SessionLocal() as setup_db:
+        _create_user(setup_db, "res-iso", "res-iso@acrevia.test", "RESEARCHER")
+        _create_user(setup_db, "exp-iso", "exp-iso@acrevia.test", "AGRICULTURAL_EXPERT")
+        setup_db.add(ExpertProfile(id="prof-iso", user_id="exp-iso", highest_degree="Ph.D.", institution="PJTSAU", verification_status="APPROVED"))
+        setup_db.add(ExpertDistrictAssignment(id="assign-iso", expert_profile_id="prof-iso", user_id="exp-iso", district="Warangal", is_active=True))
+        setup_db.add(
+            RegionalSignal(
+                id="sig-iso", district="Warangal", crop_id="cotton",
+                signal_category="OBSERVATION_SURGE", signal_title="T", signal_summary="S",
+                confidence_tier="EXPERT_REVIEWED", source_observation_count=3, distinct_farms_count=3,
+                is_outbreak_claim_suppressed=False, validation_status="UNVALIDATED_OBSERVATION",
+                recommended_action="A", observed_start_date=date(2026, 11, 1), observed_end_date=date(2026, 11, 10),
+                created_by_user_id="res-iso", source_version=1,
+            )
+        )
+        setup_db.commit()
+
+    # 1. Uncommitted review + rollback restores DB state; separate session never sees uncommitted status
+    with SessionLocal() as s1:
+        reviewed = RegionalPulseService.review_signal(s1, "sig-iso", "exp-iso", ["AGRICULTURAL_EXPERT"], "APPROVE", "Notes")
+        assert reviewed.validation_status == "EXPERT_CONFIRMED"
+        assert reviewed.source_version == 2
+        with SessionLocal() as reader:
+            persisted = reader.get(RegionalSignal, "sig-iso")
+            assert persisted.validation_status == "UNVALIDATED_OBSERVATION"
+            assert persisted.source_version == 1
+        s1.rollback()
+
+    with SessionLocal() as reader:
+        persisted = reader.get(RegionalSignal, "sig-iso")
+        assert persisted.validation_status == "UNVALIDATED_OBSERVATION"
+        assert persisted.source_version == 1
+
+    # 2. Flush exception leaves DB unchanged after rollback
+    with SessionLocal() as s2:
+        with patch.object(s2, "flush", side_effect=RuntimeError("flush boom")):
+            with pytest.raises(RuntimeError, match="flush boom"):
+                RegionalPulseService.review_signal(s2, "sig-iso", "exp-iso", ["AGRICULTURAL_EXPERT"], "APPROVE")
+        s2.rollback()
+
+    with SessionLocal() as reader:
+        persisted = reader.get(RegionalSignal, "sig-iso")
+        assert persisted.validation_status == "UNVALIDATED_OBSERVATION"
+        assert persisted.source_version == 1
+
+    # 3. Committed review is visible to a new session
+    with SessionLocal() as s3:
+        RegionalPulseService.review_signal(s3, "sig-iso", "exp-iso", ["AGRICULTURAL_EXPERT"], "APPROVE", "Committed")
+        s3.commit()
+
+    with SessionLocal() as reader:
+        persisted = reader.get(RegionalSignal, "sig-iso")
+        assert persisted.validation_status == "EXPERT_CONFIRMED"
+        assert persisted.source_version == 2
+
+
+def test_auth_service_register_user_enforces_farmer_only_and_handles_empty_role(tmp_path):
+    """
+    [SQLITE_UNIT] Proves AuthService.register_user():
+    - Rejects privileged roles (ADMIN, AGRICULTURAL_EXPERT) with AuthorizationException.
+    - Assigns 'FARMER' even when req.role is None or empty string ''.
+    - Rejects duplicate phone/email with ConflictException.
+    """
+    from types import SimpleNamespace
+    from sqlalchemy.orm import sessionmaker
+    from backend.app.services.auth_service import AuthService
+    from backend.app.schemas.auth import UserRegisterRequest
+    from backend.app.core.exceptions import AuthorizationException, ConflictException
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'auth_reg.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+    with SessionLocal() as db:
+        for bad_role in ("AGRICULTURAL_EXPERT", "RESEARCHER"):
+            req_bad = UserRegisterRequest(
+                phone="+919900001111", full_name="Bad Role", password="Password123!", role=bad_role
+            )
+            with pytest.raises(AuthorizationException):
+                AuthService.register_user(db, req_bad)
+
+        # Direct service-layer call with ADMIN or empty role
+        with pytest.raises(AuthorizationException):
+            AuthService.register_user(
+                db,
+                SimpleNamespace(
+                    phone="+919900001111", email=None, full_name="Admin Try",
+                    password="Password123!", language_preference="te", role="ADMIN"
+                ),
+            )
+
+        res_empty = AuthService.register_user(
+            db,
+            SimpleNamespace(
+                phone="+919900001112", email="farmer1@acrevia.example.com", full_name="Farmer One",
+                password="Password123!", language_preference="te", role=""
+            ),
+        )
+        assert res_empty.roles == ["FARMER"]
+
+        req_dup = UserRegisterRequest(
+            phone="+919900001112", email="farmer1@acrevia.example.com", full_name="Farmer One",
+            password="Password123!", role="FARMER"
+        )
+        with pytest.raises(ConflictException):
+            AuthService.register_user(db, req_dup)
+
+        # Atomic rollback on commit failure
+        from unittest.mock import patch
+        with patch.object(db, "commit", side_effect=RuntimeError("db commit failed")):
+            with pytest.raises(RuntimeError, match="db commit failed"):
+                AuthService.register_farmer_account(
+                    db,
+                    UserRegisterRequest(
+                        phone="+919900001199", email="rollback@acrevia.example.com",
+                        full_name="Rollback Farmer", password="Password123!", role="FARMER"
+                    ),
+                )
+        assert db.query(User).filter(User.phone == "+919900001199").first() is None
+
+
+def test_get_db_executes_reset_role_and_clears_context_on_teardown():
+    """
+    Verifies session.get_db() runs clear_tenant_context() and reset_database_role()
+    (RESET ROLE on PostgreSQL) on both normal completion and exception rollback.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from backend.app.database import session as session_mod
+
+    fake_db = MagicMock()
+    fake_db.info = {"tenant_context": {"tenant_id": "f1", "user_id": "u1", "is_admin": False}}
+    fake_db.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    fake_db.in_transaction.return_value = False
+
+    with patch.object(session_mod, "SessionLocal", return_value=fake_db):
+        gen = session_mod.get_db()
+        yielded = next(gen)
+        assert yielded is fake_db
+        with pytest.raises(StopIteration):
+            next(gen)
+
+    executed_sql = [str(c.args[0]) for c in fake_db.execute.call_args_list]
+    assert "RESET ROLE" in executed_sql
+    fake_db.commit.assert_called_once()  # persists RESET ROLE without committing app data
+    fake_db.rollback.assert_not_called()
+    fake_db.close.assert_called_once()
+
+    # Exception path rolls back app tx, commits isolated RESET ROLE, and closes
+    fake_db_err = MagicMock()
+    fake_db_err.info = {}
+    fake_db_err.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    fake_db_err.in_transaction.return_value = False
+
+    with patch.object(session_mod, "SessionLocal", return_value=fake_db_err):
+        gen2 = session_mod.get_db()
+        next(gen2)
+        with pytest.raises(RuntimeError, match="handler error"):
+            gen2.throw(RuntimeError("handler error"))
+
+    fake_db_err.rollback.assert_called_once()
+    fake_db_err.commit.assert_called_once()
+    assert "RESET ROLE" in [str(c.args[0]) for c in fake_db_err.execute.call_args_list]
+    fake_db_err.close.assert_called_once()
+
+    # RESET ROLE failure invalidates physical connection and preserves original exception
+    fake_db_broken = MagicMock()
+    fake_db_broken.info = {}
+    fake_db_broken.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    fake_db_broken.in_transaction.return_value = False
+    fake_db_broken.execute.side_effect = RuntimeError("reset role failed")
+
+    with patch.object(session_mod, "SessionLocal", return_value=fake_db_broken):
+        gen3 = session_mod.get_db()
+        next(gen3)
+        with pytest.raises(RuntimeError, match="app error"):
+            gen3.throw(RuntimeError("app error"))
+
+    fake_db_broken.invalidate.assert_called_once()
+    fake_db_broken.close.assert_called_once()
+
+
+def test_stage_b_role_provisioning_and_hardening_sql_generators():
+    """Offline SQL assertions for Stage B roles, verifier, audit trigger, registrar, and dispatcher."""
+    from backend.app.database.rls import generate_stage_b_role_provisioning_sql, generate_stage_b_hardening_statements
+
+    role_sql = "\n".join(generate_stage_b_role_provisioning_sql())
+    for login_role in ("acrevia_staging_app", "acrevia_worker_login"):
+        assert f"CREATE ROLE {login_role} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;" in role_sql
+    for nologin_role in (
+        "acrevia_worker",
+        "acrevia_verifier",
+        "acrevia_advisory_writer",
+        "acrevia_auth_registrar",
+        "acrevia_outbox_dispatcher",
+    ):
+        assert f"CREATE ROLE {nologin_role} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;" in role_sql
+    assert "REVOKE CREATE ON SCHEMA public FROM PUBLIC;" in role_sql
+
+    hardening_sql = "\n".join(generate_stage_b_hardening_statements())
+    assert "ALTER FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) SET search_path = pg_catalog, public, pg_temp;" in hardening_sql
+    assert "REVOKE ALL ON FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) FROM PUBLIC, acrevia_worker;" in hardening_sql
+    assert "GRANT EXECUTE ON FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) TO acrevia_outbox_dispatcher;" in hardening_sql
+    assert "ALTER FUNCTION public.prevent_audit_log_mutation() SET search_path = pg_catalog, pg_temp;" in hardening_sql
+    assert "CREATE OR REPLACE FUNCTION public.register_farmer_account(" in hardening_sql
+    assert "OWNER TO acrevia_auth_registrar" in hardening_sql
+    assert "CREATE OR REPLACE FUNCTION public.dispatch_provenance_outbox(" in hardening_sql
+    assert "FOR UPDATE SKIP LOCKED" in hardening_sql
+    assert "OWNER TO acrevia_outbox_dispatcher" in hardening_sql
+    assert "GRANT EXECUTE ON FUNCTION public.dispatch_provenance_outbox(INTEGER) TO acrevia_worker_login;" in hardening_sql
+
+
+def test_stage_b_migration_c329b411c87f_role_prereq_and_downgrade():
+    """Verifies Stage B migration c329b411c87f fails fast on missing PostgreSQL roles and defines downgrade."""
+    import importlib
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    mig = importlib.import_module(
+        "backend.app.database.migrations.versions.c329b411c87f_stage_b_auth_registrar_verifier_and_outbox_dispatcher"
+    )
+    assert mig.revision == "c329b411c87f"
+    assert mig.down_revision == "b219a411c87e"
+
+    bind = MagicMock()
+    bind.dialect = SimpleNamespace(name="postgresql")
+    bind.execute.return_value.fetchall.return_value = [("acrevia_staging_app",)]
+    with pytest.raises(RuntimeError, match="GATE-02 prerequisite failed"):
+        mig.verify_stage_b_roles_exist(bind)
+
+    src = Path(mig.__file__).read_text(encoding="utf-8")
+    assert "DROP FUNCTION IF EXISTS public.dispatch_provenance_outbox" in src
+    assert "DROP FUNCTION IF EXISTS public.register_farmer_account" in src

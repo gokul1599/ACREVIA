@@ -131,8 +131,23 @@ def retry_delivery(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    owned_delivery = db.scalars(
+        select(WebhookDelivery)
+        .join(WebhookEndpoint)
+        .where(
+            WebhookDelivery.id == delivery_id,
+            WebhookEndpoint.user_id == current_user.id,
+        )
+    ).first()
+    if not owned_delivery:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Webhook delivery not found")
+
     try:
-        new_delivery = WebhookService.retry_delivery(db=db, delivery_id=delivery_id)
+        new_delivery = WebhookService.retry_delivery(
+            db=db,
+            delivery_id=delivery_id,
+            owner_user_id=current_user.id,
+        )
         return new_delivery
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))

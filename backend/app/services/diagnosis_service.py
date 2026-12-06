@@ -6,6 +6,8 @@ Orchestrates foliar pathology inference, uncertainty metrics, and human agronomi
 from datetime import datetime, timezone
 from typing import Optional, List
 from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from fastapi import HTTPException, status
 
 from backend.app.models.user import User
@@ -188,52 +190,76 @@ class DiagnosisService:
         diagnosis_id: str,
         data: ExpertReviewCreateRequest,
         current_user: User,
-        db: Session
+        db: Session,
+        auto_commit: bool = True,
     ) -> ExpertReview:
-        # Check system role: user must be AGRICULTURAL_EXPERT or ADMIN
+        # Check system role: user must be APPROVED AGRICULTURAL_EXPERT or ADMIN
+        from backend.app.security.dependencies import verify_approved_expert
         user_roles = [r.id for r in current_user.roles]
-        if SystemRole.AGRICULTURAL_EXPERT.value not in user_roles and SystemRole.ADMIN.value not in user_roles:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only registered Agricultural Experts or Administrators can validate diagnoses."
-            )
+        verify_approved_expert(db, current_user.id, user_roles)
 
-        diag = db.get(DiagnosisRequest, diagnosis_id)
+        diag = db.scalars(
+            select(DiagnosisRequest).where(DiagnosisRequest.id == diagnosis_id).with_for_update()
+        ).first()
         if not diag:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Diagnosis request not found.")
 
-        # Check if expert review already exists
-        review = db.query(ExpertReview).filter(ExpertReview.diagnosis_request_id == diag.id).first()
+        # Schema enforces unique(diagnosis_request_id) with no revision history:
+        # reject duplicate or competing-expert overwrites of completed reviews.
+        review = db.scalars(
+            select(ExpertReview).where(ExpertReview.diagnosis_request_id == diag.id).with_for_update()
+        ).first()
         now_utc = datetime.now(timezone.utc)
 
-        if not review:
-            review = ExpertReview(
-                diagnosis_request_id=diag.id,
-                expert_id=current_user.id,
-                status=data.status,
-                verified_class_id=data.verified_class_id,
-                expert_notes=data.expert_notes,
-                reviewed_at=now_utc
+        if review and review.status in ("CONFIRMED", "OVERRIDDEN"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Expert review has already been submitted for this diagnosis.",
             )
-            db.add(review)
-        else:
-            review.expert_id = current_user.id
-            review.status = data.status
-            review.verified_class_id = data.verified_class_id
-            review.expert_notes = data.expert_notes
-            review.reviewed_at = now_utc
 
-        diag.status = "COMPLETED"
-        db.commit()
-        db.refresh(review)
+        try:
+            with db.begin_nested():
+                if not review:
+                    review = ExpertReview(
+                        diagnosis_request_id=diag.id,
+                        expert_id=current_user.id,
+                        status=data.status,
+                        verified_class_id=data.verified_class_id,
+                        expert_notes=data.expert_notes,
+                        reviewed_at=now_utc
+                    )
+                    db.add(review)
+                else:
+                    if review.expert_id and review.expert_id != current_user.id and SystemRole.ADMIN.value not in user_roles:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="Diagnosis review is already assigned to another expert.",
+                        )
+                    review.expert_id = current_user.id
+                    review.status = data.status
+                    review.verified_class_id = data.verified_class_id
+                    review.expert_notes = data.expert_notes
+                    review.reviewed_at = now_utc
 
-        AuditService.record_action(
+                diag.status = "COMPLETED"
+                db.flush()
+        except IntegrityError:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Expert review has already been submitted for this diagnosis.",
+            )
+
+        AuditService.stage_activity(
             db=db,
             user_id=current_user.id,
-            farm_id=diag.observation.farm_id,
+            farm_id=diag.observation.farm_id if diag.observation else None,
             action="EXPERT_REVIEW",
             resource_type="EXPERT_REVIEW",
             resource_id=review.id,
             metadata={"status": data.status, "verified_class": data.verified_class_id}
         )
+
+        if auto_commit:
+            db.commit()
+            db.refresh(review)
         return review

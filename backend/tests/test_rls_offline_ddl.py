@@ -41,9 +41,9 @@ def test_table_classification_categories_breakdown():
             counts[cat] += 1
 
     assert counts[TableCategory.TENANT_DIRECT] == 25, f"Expected 25 TENANT_DIRECT, got {counts[TableCategory.TENANT_DIRECT]}"
-    assert counts[TableCategory.USER_OWNED] == 13, f"Expected 13 USER_OWNED, got {counts[TableCategory.USER_OWNED]}"
+    assert counts[TableCategory.USER_OWNED] == 12, f"Expected 12 USER_OWNED, got {counts[TableCategory.USER_OWNED]}"
     assert counts[TableCategory.TENANT_INDIRECT] == 53, f"Expected 53 TENANT_INDIRECT, got {counts[TableCategory.TENANT_INDIRECT]}"
-    assert counts[TableCategory.SHARED_REFERENCE] == 28, f"Expected 28 SHARED_REFERENCE, got {counts[TableCategory.SHARED_REFERENCE]}"
+    assert counts[TableCategory.SHARED_REFERENCE] == 29, f"Expected 29 SHARED_REFERENCE, got {counts[TableCategory.SHARED_REFERENCE]}"
     assert counts[TableCategory.COMMUNITY_COLLABORATIVE] == 16, f"Expected 16 COMMUNITY_COLLABORATIVE, got {counts[TableCategory.COMMUNITY_COLLABORATIVE]}"
 
 

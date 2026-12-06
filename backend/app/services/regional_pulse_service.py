@@ -76,6 +76,9 @@ class RegionalPulseService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Official state advisories can only be published by administrative authorities with verified source provenance.",
             )
+        if data.confidence_tier == "EXPERT_REVIEWED" and "AGRICULTURAL_EXPERT" in effective_roles and "ADMIN" not in effective_roles:
+            from backend.app.security.dependencies import verify_approved_expert
+            verify_approved_expert(db, actor_id or "", effective_roles, district=data.district)
 
         # Check if evidences are provided either explicitly or via data model
         effective_evidences = evidences or getattr(data, "evidences", None)
@@ -442,6 +445,10 @@ class RegionalPulseService:
         if not signal:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Regional signal not found")
 
+        if "AGRICULTURAL_EXPERT" in actor_roles and "ADMIN" not in actor_roles:
+            from backend.app.security.dependencies import verify_approved_expert
+            verify_approved_expert(db, actor_id or "", actor_roles, district=signal.district)
+
         # Replay / State Conflict Verification
         if signal.validation_status in ("EXPERT_CONFIRMED", "ADMIN_CONFIRMED"):
             raise HTTPException(
@@ -735,7 +742,7 @@ class RegionalPulseService:
            ExpertDistrictAssignment matching signal.district (for AGRICULTURAL_EXPERT).
         4. Row-level FOR UPDATE lock + 409 Conflict on already-reviewed signals.
         """
-        from backend.app.models.expert_profile import ExpertProfile, ExpertDistrictAssignment
+        from backend.app.security.dependencies import verify_approved_expert
         from backend.app.services.audit_service import AuditService
 
         is_expert = "AGRICULTURAL_EXPERT" in actor_roles
@@ -745,16 +752,6 @@ class RegionalPulseService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only verified AGRICULTURAL_EXPERT or ADMIN roles may review regional signals",
             )
-
-        if is_expert and not is_admin:
-            profile = db.scalars(
-                select(ExpertProfile).where(ExpertProfile.user_id == reviewer_id)
-            ).first()
-            if not profile or profile.verification_status != "APPROVED":
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Expert profile must be APPROVED before reviewing regional signals",
-                )
 
         stmt = (
             select(RegionalSignal)
@@ -766,19 +763,7 @@ class RegionalPulseService:
         if not signal:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Regional signal not found")
 
-        if is_expert and not is_admin:
-            assignment = db.scalars(
-                select(ExpertDistrictAssignment).where(
-                    ExpertDistrictAssignment.user_id == reviewer_id,
-                    ExpertDistrictAssignment.district == signal.district,
-                    ExpertDistrictAssignment.is_active == True,
-                )
-            ).first()
-            if not assignment:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Expert is not assigned to district '{signal.district}'",
-                )
+        verify_approved_expert(db, reviewer_id, actor_roles, district=signal.district)
 
         if signal.created_by_user_id and signal.created_by_user_id == reviewer_id:
             raise HTTPException(
@@ -818,6 +803,7 @@ class RegionalPulseService:
                 "decision": decision,
             },
         )
+        db.flush()
         return signal
 
     @staticmethod

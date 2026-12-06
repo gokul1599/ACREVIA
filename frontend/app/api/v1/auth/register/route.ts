@@ -58,11 +58,17 @@ export async function POST(req: NextRequest) {
     const cleanLang = ["te", "en", "hi"].includes(language_preference)
       ? language_preference
       : "te";
-    const cleanRole = ["FARMER", "AGRICULTURAL_EXPERT", "RESEARCHER"].includes(
-      role
-    )
-      ? role
-      : "FARMER";
+    if (role !== "FARMER") {
+      return NextResponse.json(
+        {
+          error_type: "AuthorizationException",
+          detail:
+            "Public registration only permits the FARMER role; privileged roles require administrative onboarding.",
+        },
+        { status: 403 }
+      );
+    }
+    const cleanRole = "FARMER";
 
     const sql = getDb();
 

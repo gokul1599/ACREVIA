@@ -161,3 +161,52 @@ def verify_farm_access(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Access to requested farm is forbidden: you are not an owner or member."
     )
+
+
+def verify_approved_expert(
+    db: Session,
+    user_id: str,
+    actor_roles: List[str],
+    district: Optional[str] = None,
+) -> None:
+    """
+    EXP-AUTH-01: Shared expert accreditation guard.
+    - ADMIN bypasses expert profile/district checks.
+    - AGRICULTURAL_EXPERT requires ExpertProfile.verification_status == 'APPROVED'.
+    - When `district` is provided, also requires an active ExpertDistrictAssignment
+      for that exact district.
+    """
+    from sqlalchemy import select
+    from backend.app.models.expert_profile import ExpertProfile, ExpertDistrictAssignment
+
+    if SystemRole.ADMIN.value in actor_roles:
+        return
+
+    if SystemRole.AGRICULTURAL_EXPERT.value not in actor_roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only verified AGRICULTURAL_EXPERT or ADMIN roles may perform this action.",
+        )
+
+    profile = db.scalars(
+        select(ExpertProfile).where(ExpertProfile.user_id == user_id)
+    ).first()
+    if not profile or profile.verification_status != "APPROVED":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Expert profile must be APPROVED before performing expert actions.",
+        )
+
+    if district is not None:
+        assignment = db.scalars(
+            select(ExpertDistrictAssignment).where(
+                ExpertDistrictAssignment.user_id == user_id,
+                ExpertDistrictAssignment.district == district,
+                ExpertDistrictAssignment.is_active == True,
+            )
+        ).first()
+        if not assignment:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Expert is not assigned to district '{district}'.",
+            )

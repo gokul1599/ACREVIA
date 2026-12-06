@@ -192,7 +192,11 @@ class NutrientService:
         db: Session,
         expert_user_id: str,
         request: NutrientExpertReviewRequest,
+        actor_roles: Optional[List[str]] = None,
     ) -> NutrientExpertReview:
+        from backend.app.security.dependencies import verify_approved_expert
+        verify_approved_expert(db, expert_user_id, actor_roles or [])
+
         assessment = db.get(NutrientAssessment, request.nutrient_assessment_id)
         if not assessment:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Nutrient assessment not found")

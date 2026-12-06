@@ -93,6 +93,8 @@ def register_knowledge_source(
     Registers an approved agricultural publisher institution (ICAR, PJTSAU, KVK, etc.).
     Restricted to Administrators and Agricultural Experts.
     """
+    from backend.app.security.dependencies import verify_approved_expert
+    verify_approved_expert(db, current_user.id, [r.id for r in current_user.roles])
     return IngestionService.register_source(data=data, current_user=current_user, db=db)
 
 
@@ -146,6 +148,8 @@ async def ingest_document(
     Uploads and processes an agricultural document (PDF, DOCX, HTML, Markdown).
     Executes structure-aware chunking and vector embedding persistence.
     """
+    from backend.app.security.dependencies import verify_approved_expert
+    verify_approved_expert(db, current_user.id, [r.id for r in current_user.roles])
     content = await file.read()
     if not content:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded document is empty.")

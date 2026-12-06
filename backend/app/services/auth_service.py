@@ -8,7 +8,7 @@ from sqlalchemy import or_
 
 from backend.app.core.security import hash_password, verify_password, create_access_token
 from backend.app.core.config import settings
-from backend.app.core.exceptions import ConflictException, AuthenticationException
+from backend.app.core.exceptions import ConflictException, AuthenticationException, AuthorizationException
 from backend.app.models.user import User, Role
 from backend.app.schemas.auth import UserRegisterRequest, UserLoginRequest, TokenResponse, UserSummaryResponse
 from backend.app.services.audit_service import audit_service
@@ -16,8 +16,17 @@ from backend.app.services.audit_service import audit_service
 
 class AuthService:
     @staticmethod
-    def register_user(db: Session, req: UserRegisterRequest) -> UserSummaryResponse:
-        """Registers a new user and assigns requested system role."""
+    def register_farmer_account(db: Session, req: UserRegisterRequest) -> UserSummaryResponse:
+        """
+        Canonical FARMER-only public registration path.
+        Rejects privileged roles, assigns 'FARMER' unconditionally, enforces
+        duplicate phone/email checks, and rolls back atomically on failure.
+        """
+        if (req.role or "FARMER") != "FARMER":
+            raise AuthorizationException(
+                "Public registration only permits the FARMER role; privileged roles require administrative onboarding."
+            )
+        assigned_role = "FARMER"
         # 1. Duplicate phone check
         existing_phone = db.query(User).filter(User.phone == req.phone).first()
         if existing_phone:
@@ -29,7 +38,7 @@ class AuthService:
             if existing_email:
                 raise ConflictException(f"User with email '{req.email}' already exists.")
 
-        # 3. Create User
+        # 3. Create User + attach FARMER role atomically
         hashed_pw = hash_password(req.password)
         user = User(
             phone=req.phone,
@@ -41,16 +50,19 @@ class AuthService:
             is_verified=False
         )
 
-        # 4. Attach Role
-        role_record = db.get(Role, req.role)
+        role_record = db.get(Role, assigned_role)
         if not role_record:
-            role_record = Role(id=req.role, description=f"{req.role} system role")
+            role_record = Role(id=assigned_role, description=f"{assigned_role} system role")
             db.add(role_record)
         user.roles.append(role_record)
 
-        db.add(user)
-        db.commit()
-        db.refresh(user)
+        try:
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+        except Exception:
+            db.rollback()
+            raise
 
         audit_service.record_activity(
             db=db,
@@ -58,7 +70,7 @@ class AuthService:
             resource_type="USER",
             resource_id=user.id,
             user_id=user.id,
-            metadata={"phone": req.phone, "role": req.role}
+            metadata={"role": assigned_role}
         )
 
         return UserSummaryResponse(
@@ -71,6 +83,11 @@ class AuthService:
             is_verified=user.is_verified,
             roles=[r.id for r in user.roles]
         )
+
+    @staticmethod
+    def register_user(db: Session, req: UserRegisterRequest) -> UserSummaryResponse:
+        """Registers a new user. Public registration is strictly restricted to FARMER role."""
+        return AuthService.register_farmer_account(db=db, req=req)
 
     @staticmethod
     def authenticate_user(db: Session, req: UserLoginRequest) -> TokenResponse:

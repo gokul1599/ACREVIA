@@ -557,19 +557,19 @@ def test_webhook_registration_hmac_and_ssrf_protection(
     stale_sig = WebhookService.compute_hmac_signature(secret, stale_ts, test_payload)
     assert WebhookService.verify_incoming_signature(secret, stale_sig, stale_ts, test_payload) is False
 
-    # 6. Outbox dispatch test
+    # 6. Outbox dispatch test (fail-closed queued state without live HTTP adapter)
     res = client.post(
         "/api/v1/webhooks/test-dispatch?event_type=crop.diagnosis.completed",
         headers=headers,
     )
     assert res.status_code == 201
     event_data = res.json()
-    assert event_data["status"] == "DELIVERED"
+    assert event_data["status"] == "QUEUED"
 
-    # Verify delivery record was created
+    # Verify delivery record was created without fabricated 200 OK
     res = client.get("/api/v1/webhooks/deliveries", headers=headers)
     assert res.status_code == 200
     deliveries = res.json()
     assert len(deliveries) >= 1
-    assert deliveries[0]["status"] == "SUCCESS"
-    assert deliveries[0]["response_status_code"] == 200
+    assert deliveries[0]["status"] == "QUEUED_NO_TRANSPORT"
+    assert deliveries[0]["response_status_code"] is None

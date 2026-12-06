@@ -16,7 +16,8 @@ from backend.app.schemas.nutrient_intelligence import (
     NutrientExpertReviewRequest,
     NutrientExpertReviewResponse,
 )
-from backend.app.security.dependencies import get_current_user
+from backend.app.security.dependencies import get_current_user, require_roles
+from backend.app.security.permissions import SystemRole
 from backend.app.services.nutrient_service import NutrientService
 
 router = APIRouter(prefix="/nutrient", tags=["ACREVIA Nutrient Intelligence"])
@@ -43,7 +44,12 @@ def get_nutrient_assessment(
 @router.post("/expert-review", response_model=NutrientExpertReviewResponse, status_code=status.HTTP_200_OK)
 def submit_expert_review(
     request: NutrientExpertReviewRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(SystemRole.AGRICULTURAL_EXPERT.value, SystemRole.ADMIN.value)),
     db: Session = Depends(get_db),
 ):
-    return NutrientService.submit_expert_review(db=db, expert_user_id=current_user.id, request=request)
+    return NutrientService.submit_expert_review(
+        db=db,
+        expert_user_id=current_user.id,
+        request=request,
+        actor_roles=[r.id for r in current_user.roles],
+    )

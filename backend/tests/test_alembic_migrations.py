@@ -56,12 +56,17 @@ def test_alembic_revision_graph_integrity():
     assert "f043516098f8" in revisions
     assert down_revisions["f043516098f8"] is None
 
-    # Target head revision must be a1089411c87d (PostgreSQL RLS tenant isolation)
+    # Target head revision must be c329b411c87f (Stage B auth registrar, verifier, and outbox dispatcher)
+    # stacked on b219a411c87e -> a1089411c87d
     assert "a1089411c87d" in revisions
     assert down_revisions["a1089411c87d"] == "f4894a11c87d"
+    assert "b219a411c87e" in revisions
+    assert down_revisions["b219a411c87e"] == "a1089411c87d"
+    assert "c329b411c87f" in revisions
+    assert down_revisions["c329b411c87f"] == "b219a411c87e"
 
     # Verify linear chain from head back to base
-    curr = "a1089411c87d"
+    curr = "c329b411c87f"
     visited = []
     while curr is not None:
         visited.append(curr)

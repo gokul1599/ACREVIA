@@ -236,3 +236,27 @@ Rather than assigning equal weight to trivial and complex tasks, requirements ar
 
 $$\text{Weighted Completion Score} = \mathbf{97.2\%}$$
 *(Disclosed calculation: $25\% \times 1.00 + 25\% \times 1.00 + 25\% \times 0.94 + 15\% \times 1.00 + 10\% \times 0.88 = 97.2\%$)*
+
+---
+
+## RECONCILED WHOLE-PROJECT ACREVIA PROGRESS INVENTORY (2026-12-06, AUDITED)
+
+> **Superseding & Filename Notice:** The `97.2%` score above reflects the `2026-11-08` snapshot (`3de8ceb`) prior to Phase 07 security/RLS audits, Stages 11–14 expansion (`135` tables), CI failure `47560051798`, `DB-CREDENTIAL-EXPOSURE-01`, and operational release gating. Although this file resides under `docs/audits/stages-02-to-10/`, keeping it in place avoids breaking existing audit links while the 14-domain audited model below reconciles **Stages 02–14 individually** plus **Operational Release**, removes Stage 07/Phase 07 overlap, discounts Stages 09–14 to `0.65`–`0.70`, and awards **`0.00`** to Operational Release.
+
+| # | Milestone / Stage Domain | Weight | Status | Verified Fraction | Weighted Score | Evidence & Remaining Blockers |
+|---|---|---:|---|---:|---:|---|
+| 1 | Stage 02 — Dataset Engineering & 28-Class Taxonomy | 7% | `PARTIAL` | 0.70 | 4.90% | `ml/` pipelines & 25 non-torch tests collect; `data/raw/` externalized; `torch` blocked locally on Windows |
+| 2 | Stage 03 — MultiCrop CV, Calibration & ONNX | 8% | `PARTIAL` | 0.60 | 4.80% | Model/calibration/abstention implemented; `torch\lib\shm.dll` blocked locally; current CI not green |
+| 3 | Stage 04 — FastAPI Backend, 135-Table Schema & Alembic | 10% | `PARTIAL` | 0.85 | 8.50% | `135==135==135`, `py_compile` 18 `.py` OK, Alembic 9-rev graph passes; `b219a411c87e` unapplied on live PG (`GATE-02`) |
+| 4 | Stage 05 — KrishiBrain RAG & Agricultural Safety | 8% | `PARTIAL` | 0.75 | 6.00% | RAG/safety + Phase 07 nutrient expert-review auth verified offline; endpoint SQLite tests blocked locally |
+| 5 | Stage 06 — Farmer PWA, Offline-First UX & Voice | 8% | `PARTIAL` | 0.70 | 5.60% | App Router, i18n, `register/route.ts` farmer-only lock; `IndexedDB` migration (`TASK-S06-01`) & current CI pending |
+| 6 | Stage 07 — RiskCast, ExpertConnect & Regional Pulse Core | 9% | `PARTIAL` | 0.65 | 5.85% | Domain core implemented (without double-counting Phase 07 gates); `process_provenance_outbox()` has 0 callers; 3 recovery tests `FIXED_IN_WORKING_TREE_NOT_EXECUTED` |
+| 7 | Stage 08 / Phase 07 — Security, RLS, Credentials & CI | 14% | `PARTIAL` | 0.41 | 5.74% | Exact Phase 07 12-category score (`41%`, `+7%` for `register_farmer_account()`, `dispatch_provenance_outbox()`, `reset_database_role()`, `c329b411c87f`, & offline tests): `GATE-02..05`, `63deadd` (`GATE-04`), & `MODE B` open |
+| 8 | Stage 09 — Geospatial, Satellite, IoT & Fusion | 6% | `PARTIAL` | 0.65 | 3.90% | Wired in `router.py` & services; `test_stage9.py` (7 SQLite tests) blocked locally; no live IoT/satellite prod verification |
+| 9 | Stage 10 — Agricultural Digital Twin & Optimization | 6% | `PARTIAL` | 0.65 | 3.90% | Wired in `router.py` & services; `test_stage10.py` (8 SQLite tests) blocked locally; no field validation |
+| 10 | Stage 11 — Agricultural Economics, Harvest & Loss Bundles | 5% | `PARTIAL` | 0.65 | 3.25% | Wired in `router.py` & services; `test_stage11.py` (7 SQLite tests) blocked locally; no live market/PMFBY verification |
+| 11 | Stage 12 — Collaboration Network, Collectives & Commons | 5% | `PARTIAL` | 0.70 | 3.50% | Wired in `router.py` & services; `connect`/`commons` Phase 07 offline verified; `test_stage12.py` (6 SQLite tests) await CI |
+| 12 | Stage 13 — Soil Health, Water, Climate & Nutrient Governance | 4% | `PARTIAL` | 0.65 | 2.60% | Wired in `router.py` & services; nutrient expert-review auth verified offline; `test_stage13.py` (7 SQLite tests) await CI |
+| 13 | Stage 14 — Open API, Consent Exchange & Webhooks | 4% | `PARTIAL` | 0.65 | 2.60% | Wired in `router.py` & services; `test_stage14.py` (9 SQLite tests) blocked locally; no live partner verification |
+| 14 | Operational Release, Monitoring & 50-Farmer Pilot | 6% | `NOT_STARTED` | 0.00 | 0.00% | `0%` operational implementation: physical pilot (`TASK-S08-01`), live outbox scheduler, & `Tier C` not executed (protocol docs excluded) |
+| **Total** | **Whole-Project ACREVIA (14-Domain Audited 2026-12-06)** | **100%** | **Provisional** | — | **61.14% (61.1%)** | **14 domains (Stages 02–14 individually + Ops); remaining 38.86% gated on CI, `GATE-02..05`, `MODE B`, `IndexedDB`, live integrations, and physical pilot** |

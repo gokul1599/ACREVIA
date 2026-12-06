@@ -68,7 +68,7 @@ TABLE_CLASSIFICATION: Dict[str, Dict[str, Any]] = {
     # 2. User-Owned Tables (13 tables)
     "users": {"category": TableCategory.USER_OWNED, "column": "id"},
     "session_tokens": {"category": TableCategory.USER_OWNED, "column": "user_id"},
-    "user_roles": {"category": TableCategory.USER_OWNED, "column": "user_id"},
+    "user_roles": {"category": TableCategory.SHARED_REFERENCE, "access_type": "ADMINISTRATIVE", "column": "user_id"},
     "consent_records": {"category": TableCategory.USER_OWNED, "column": "user_id"},
     "api_applications": {"category": TableCategory.USER_OWNED, "column": "user_id"},
     "webhook_endpoints": {"category": TableCategory.USER_OWNED, "column": "user_id"},
@@ -327,12 +327,46 @@ def clear_tenant_context(session: Session) -> None:
 
     try:
         bind = session.get_bind()
-        if bind and bind.dialect.name == "postgresql":
+        in_tx = session.in_transaction() if callable(getattr(session, "in_transaction", None)) else True
+        if bind and bind.dialect.name == "postgresql" and in_tx:
             session.execute(sa.text("SELECT set_config('app.current_tenant_id', '', true)"))
             session.execute(sa.text("SELECT set_config('app.current_user_id', '', true)"))
             session.execute(sa.text("SELECT set_config('app.is_admin', 'false', true)"))
     except Exception:
         pass
+
+
+def reset_database_role(session: Session) -> None:
+    """
+    Resets any session-level PostgreSQL role switch (`RESET ROLE`) before
+    returning a pooled connection.
+
+    PostgreSQL `RESET ROLE` is transactional: rolling back after `RESET ROLE`
+    undoes the reset. Therefore, if no application transaction is active
+    (`in_transaction() is False`), this executes `RESET ROLE` in an isolated
+    cleanup transaction and commits it so the reset persists on the physical
+    connection without committing any application data. If `RESET ROLE` fails,
+    `session.invalidate()` discards the physical connection from the pool and
+    errors are swallowed so an original application exception is never masked.
+    """
+    try:
+        bind = session.get_bind()
+        if bind and bind.dialect.name == "postgresql":
+            in_tx = session.in_transaction() if callable(getattr(session, "in_transaction", None)) else False
+            if in_tx:
+                # Never commit an active application transaction during teardown;
+                # caller/get_db() must commit or rollback app work beforehand.
+                session.execute(sa.text("RESET ROLE"))
+            else:
+                session.execute(sa.text("RESET ROLE"))
+                if callable(getattr(session, "commit", None)):
+                    session.commit()
+    except Exception:
+        try:
+            if callable(getattr(session, "invalidate", None)):
+                session.invalidate()
+        except Exception:
+            pass
 
 
 def generate_rls_ddl(table_name: str, category: TableCategory, column_name: str = "farm_id") -> str:
@@ -345,6 +379,34 @@ def generate_rls_ddl(table_name: str, category: TableCategory, column_name: str 
       - At least one PERMISSIVE policy must grant access for an operation.
       - RESTRICTIVE policies combine via AND to strictly enforce tenant boundary constraints.
     """
+    if table_name == "user_roles":
+        return f"""
+-- Table: user_roles (Privileged Role Assignment — Admin/Trusted Registrar Write Only)
+ALTER TABLE user_roles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_roles FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS user_roles_select_policy ON user_roles;
+CREATE POLICY user_roles_select_policy ON user_roles
+    AS PERMISSIVE
+    FOR SELECT
+    TO PUBLIC
+    USING (
+        {ADMIN_BYPASS_SQL}
+        OR (
+            current_setting('app.current_user_id', true) != ''
+            AND user_id::text = current_setting('app.current_user_id', true)
+        )
+    );
+
+DROP POLICY IF EXISTS user_roles_admin_write_policy ON user_roles;
+CREATE POLICY user_roles_admin_write_policy ON user_roles
+    AS PERMISSIVE
+    FOR ALL
+    TO PUBLIC
+    USING ({ADMIN_BYPASS_SQL})
+    WITH CHECK ({ADMIN_BYPASS_SQL});
+"""
+
     if table_name == "expert_district_assignments":
         return f"""
 -- Table: expert_district_assignments (Privileged District Authorization — Admin-Managed Write)
@@ -1081,6 +1143,12 @@ for tbl_name, tbl_meta in TABLE_CLASSIFICATION.items():
         can_update = False
         can_delete = False
         priv_group = "TENANT_DIRECT_APPEND_ONLY"
+    elif tbl_name == "user_roles":
+        # Users may read their own roles; writes require trusted registration/admin authority
+        can_insert = False
+        can_update = False
+        can_delete = False
+        priv_group = "ADMIN_ROLE_MANAGED"
     elif tbl_name == "expert_district_assignments":
         # Experts may read their own assignments; writes require trusted assignment-management authority
         can_insert = False
@@ -1284,6 +1352,21 @@ $$;""",
         f"ALTER FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) OWNER TO {verifier_role};",
         "REVOKE ALL ON FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) FROM PUBLIC;",
         f"GRANT EXECUTE ON FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) TO {worker_role};",
+        f"REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.audit_logs FROM PUBLIC, {app_role}, {worker_role}, {verifier_role}, {advisory_writer_role};",
+        f"GRANT SELECT, INSERT ON TABLE public.audit_logs TO {app_role};",
+        """CREATE OR REPLACE FUNCTION public.prevent_audit_log_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION 'audit_logs is append-only; UPDATE and DELETE are prohibited';
+END;
+$$;""",
+        "DROP TRIGGER IF EXISTS trg_audit_logs_append_only ON public.audit_logs;",
+        """CREATE TRIGGER trg_audit_logs_append_only
+    BEFORE UPDATE OR DELETE ON public.audit_logs
+    FOR EACH ROW
+    EXECUTE FUNCTION public.prevent_audit_log_mutation();""",
     ]
 
 
@@ -1305,4 +1388,159 @@ def generate_phase07_hardening_ddl(
             advisory_writer_role=advisory_writer_role,
         )
     )
+
+
+def generate_stage_b_role_provisioning_sql(
+    app_role: str = "acrevia_staging_app",
+    worker_login_role: str = "acrevia_worker_login",
+    worker_role: str = "acrevia_worker",
+    verifier_role: str = "acrevia_verifier",
+    advisory_writer_role: str = "acrevia_advisory_writer",
+    registrar_role: str = "acrevia_auth_registrar",
+    dispatcher_role: str = "acrevia_outbox_dispatcher",
+) -> list[str]:
+    """
+    GATE-02 Stage B least-privilege PostgreSQL role provisioning statements.
+    Separates dedicated non-owner LOGIN principals (`acrevia_staging_app`,
+    `acrevia_worker_login`) from NOLOGIN group/function-owner roles, all with
+    NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT.
+    """
+    login_roles = (app_role, worker_login_role)
+    nologin_roles = (
+        worker_role,
+        verifier_role,
+        advisory_writer_role,
+        registrar_role,
+        dispatcher_role,
+    )
+    stmts: list[str] = []
+    for role in login_roles:
+        stmts.append(
+            f"""DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{role}') THEN
+        CREATE ROLE {role} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+    ELSE
+        ALTER ROLE {role} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+    END IF;
+END
+$$;"""
+        )
+    for role in nologin_roles:
+        stmts.append(
+            f"""DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{role}') THEN
+        CREATE ROLE {role} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+    ELSE
+        ALTER ROLE {role} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+    END IF;
+END
+$$;"""
+        )
+    stmts.append("REVOKE CREATE ON SCHEMA public FROM PUBLIC;")
+    return stmts
+
+
+def generate_stage_b_hardening_statements(
+    app_role: str = "acrevia_staging_app",
+    worker_login_role: str = "acrevia_worker_login",
+    worker_role: str = "acrevia_worker",
+    verifier_role: str = "acrevia_verifier",
+    registrar_role: str = "acrevia_auth_registrar",
+    dispatcher_role: str = "acrevia_outbox_dispatcher",
+) -> list[str]:
+    """
+    Decisions B & C Stage B hardening DDL statements (to be applied only under GATE-02/03):
+    - VERIFIER-SEC-01: Hardens verify_regional_signal_provenance() with
+      `SET search_path = pg_catalog, public, pg_temp` (pg_temp explicitly last),
+      revokes EXECUTE from PUBLIC and worker_role, and grants EXECUTE solely to dispatcher_role.
+    - Hardens prevent_audit_log_mutation() with `SET search_path = pg_catalog, pg_temp`.
+    - RLS-ROLE-ASSIGNMENT-01: Creates register_farmer_account(...) SECURITY DEFINER owned by
+      registrar_role with hardcoded 'FARMER' role assignment and explicit users/user_roles FORCE RLS policies.
+    - OUTBOX-DISPATCHER: Creates dispatch_provenance_outbox(p_batch_limit) SECURITY DEFINER
+      owned by dispatcher_role with 1..50 bounded FOR UPDATE SKIP LOCKED claiming.
+    """
+    return [
+        "ALTER FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) SET search_path = pg_catalog, public, pg_temp;",
+        f"REVOKE ALL ON FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) FROM PUBLIC, {worker_role};",
+        f"GRANT EXECUTE ON FUNCTION public.verify_regional_signal_provenance(VARCHAR(36)) TO {dispatcher_role};",
+        "ALTER FUNCTION public.prevent_audit_log_mutation() SET search_path = pg_catalog, pg_temp;",
+        # Decision B: register_farmer_account (acrevia_auth_registrar)
+        "ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;",
+        "ALTER TABLE public.users FORCE ROW LEVEL SECURITY;",
+        "ALTER TABLE public.user_roles ENABLE ROW LEVEL SECURITY;",
+        "ALTER TABLE public.user_roles FORCE ROW LEVEL SECURITY;",
+        "DROP POLICY IF EXISTS users_registrar_insert_policy ON public.users;",
+        f"""CREATE POLICY users_registrar_insert_policy ON public.users
+    AS PERMISSIVE
+    FOR INSERT
+    TO {registrar_role}
+    WITH CHECK (true);""",
+        "DROP POLICY IF EXISTS user_roles_registrar_insert_policy ON public.user_roles;",
+        f"""CREATE POLICY user_roles_registrar_insert_policy ON public.user_roles
+    AS PERMISSIVE
+    FOR INSERT
+    TO {registrar_role}
+    WITH CHECK (role_id = 'FARMER');""",
+        f"GRANT INSERT ON TABLE public.users, public.user_roles TO {registrar_role};",
+        f"GRANT SELECT ON TABLE public.roles TO {registrar_role};",
+        """CREATE OR REPLACE FUNCTION public.register_farmer_account(
+    p_phone VARCHAR(30),
+    p_email VARCHAR(255),
+    p_hashed_password VARCHAR(255),
+    p_full_name VARCHAR(150),
+    p_language_preference VARCHAR(10) DEFAULT 'te'
+)
+RETURNS VARCHAR(36)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+    v_user_id VARCHAR(36);
+BEGIN
+    IF CURRENT_USER::text <> 'acrevia_auth_registrar' THEN
+        RAISE EXCEPTION 'register_farmer_account must execute under acrevia_auth_registrar ownership';
+    END IF;
+    v_user_id := pg_catalog.gen_random_uuid()::text;
+    INSERT INTO public.users (id, phone, email, hashed_password, full_name, language_preference, is_active, is_verified, created_at, updated_at)
+    VALUES (v_user_id, p_phone, p_email, p_hashed_password, p_full_name, COALESCE(NULLIF(p_language_preference, ''), 'te'), TRUE, FALSE, NOW(), NOW());
+    INSERT INTO public.user_roles (user_id, role_id)
+    VALUES (v_user_id, 'FARMER');
+    RETURN v_user_id;
+END;
+$$;""",
+        f"ALTER FUNCTION public.register_farmer_account(VARCHAR(30), VARCHAR(255), VARCHAR(255), VARCHAR(150), VARCHAR(10)) OWNER TO {registrar_role};",
+        "REVOKE ALL ON FUNCTION public.register_farmer_account(VARCHAR(30), VARCHAR(255), VARCHAR(255), VARCHAR(150), VARCHAR(10)) FROM PUBLIC;",
+        f"GRANT EXECUTE ON FUNCTION public.register_farmer_account(VARCHAR(30), VARCHAR(255), VARCHAR(255), VARCHAR(150), VARCHAR(10)) TO {app_role};",
+        # Decision C: dispatch_provenance_outbox (acrevia_outbox_dispatcher)
+        f"GRANT SELECT, UPDATE ON TABLE public.provenance_outbox_events TO {dispatcher_role};",
+        """CREATE OR REPLACE FUNCTION public.dispatch_provenance_outbox(p_batch_limit INTEGER DEFAULT 25)
+RETURNS TABLE(event_id VARCHAR(36), entity_type VARCHAR(50), entity_id VARCHAR(36), attempts INTEGER)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+    IF CURRENT_USER::text <> 'acrevia_outbox_dispatcher' THEN
+        RAISE EXCEPTION 'dispatch_provenance_outbox must execute under acrevia_outbox_dispatcher ownership';
+    END IF;
+    IF p_batch_limit IS NULL OR p_batch_limit < 1 OR p_batch_limit > 50 THEN
+        RAISE EXCEPTION 'p_batch_limit must be between 1 and 50';
+    END IF;
+    RETURN QUERY
+    SELECT e.id, e.entity_type, e.entity_id, e.attempts
+    FROM public.provenance_outbox_events e
+    WHERE e.status = 'PENDING'
+      AND e.attempts < 3
+    ORDER BY e.created_at ASC
+    LIMIT p_batch_limit
+    FOR UPDATE SKIP LOCKED;
+END;
+$$;""",
+        f"ALTER FUNCTION public.dispatch_provenance_outbox(INTEGER) OWNER TO {dispatcher_role};",
+        "REVOKE ALL ON FUNCTION public.dispatch_provenance_outbox(INTEGER) FROM PUBLIC;",
+        f"GRANT EXECUTE ON FUNCTION public.dispatch_provenance_outbox(INTEGER) TO {worker_login_role};",
+    ]
 

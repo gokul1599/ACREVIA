@@ -670,8 +670,8 @@ def test_database_privileges_truncate_and_views_audit():
     assert privs["bypass_rls"] is False
     assert privs["admin_role_membership"] is False
 
-    # Verify that all 132 entities are standard base tables
-    assert len(Base.metadata.tables) == 132
+    # Verify that all 135 entities are standard base tables
+    assert len(Base.metadata.tables) == 135
     for name, tbl in Base.metadata.tables.items():
         # SQLAlchemy Table objects represent base tables (not views)
         assert tbl.name == name
@@ -970,18 +970,18 @@ def test_132_tables_exact_crosswalk_set_equality():
     meta_tables = set(Base.metadata.tables.keys())
     class_tables = set(TABLE_CLASSIFICATION.keys())
 
-    assert len(meta_tables) == 132
-    assert len(class_tables) == 132
+    assert len(meta_tables) == 135
+    assert len(class_tables) == 135
     assert meta_tables == class_tables, f"Difference: {meta_tables ^ class_tables}"
 
     # Category counts
     category_counts = Counter(v["category"].value for v in TABLE_CLASSIFICATION.values())
     assert category_counts["tenant_direct"] == 25
-    assert category_counts["user_owned"] == 13
+    assert category_counts["user_owned"] == 12
     assert category_counts["tenant_indirect"] == 53
-    assert category_counts["shared_reference"] == 25
+    assert category_counts["shared_reference"] == 29
     assert category_counts["community"] == 16
-    assert sum(category_counts.values()) == 132
+    assert sum(category_counts.values()) == 135
 
     # FORCE RLS count
     force_count = 0
@@ -993,8 +993,8 @@ def test_132_tables_exact_crosswalk_set_equality():
         if "FORCE ROW LEVEL SECURITY" in ddl:
             force_count += 1
 
-    assert enable_count == 132
-    assert force_count == 110
+    assert enable_count == 135
+    assert force_count == 112
 
 
 # ==============================================================================
@@ -1645,10 +1645,10 @@ def test_132_tables_privilege_crosswalk_exact_counts_and_no_blanket_dml():
     class_set = set(TABLE_CLASSIFICATION.keys())
     priv_set = set(PRIVILEGE_CROSSWALK.keys())
 
-    assert len(meta_set) == 132
-    assert len(class_set) == 132
-    assert len(priv_set) == 132
-    assert meta_set == class_set == priv_set, "All three sets must have exact equality across 132 entities"
+    assert len(meta_set) == 135
+    assert len(class_set) == 135
+    assert len(priv_set) == 135
+    assert meta_set == class_set == priv_set, "All three sets must have exact equality across 135 entities"
 
     select_count = sum(1 for p in PRIVILEGE_CROSSWALK.values() if p["SELECT"])
     insert_count = sum(1 for p in PRIVILEGE_CROSSWALK.values() if p["INSERT"])
@@ -1658,10 +1658,10 @@ def test_132_tables_privilege_crosswalk_exact_counts_and_no_blanket_dml():
     references_count = sum(1 for p in PRIVILEGE_CROSSWALK.values() if p["REFERENCES"])
     trigger_count = sum(1 for p in PRIVILEGE_CROSSWALK.values() if p["TRIGGER"])
 
-    assert select_count == 132
+    assert select_count == 135
     assert insert_count == 108
     assert update_count == 107
-    assert delete_count == 90
+    assert delete_count == 89
     assert truncate_count == 0
     assert references_count == 0
     assert trigger_count == 0
@@ -2772,12 +2772,12 @@ def test_idempotent_privilege_grants_ddl_explicit_revokes():
     # 5. 3-way set equality and exact counts
     import backend.app.models
     assert set(Base.metadata.tables.keys()) == set(TABLE_CLASSIFICATION.keys()) == set(PRIVILEGE_CROSSWALK.keys())
-    assert len(PRIVILEGE_CROSSWALK) == 132
+    assert len(PRIVILEGE_CROSSWALK) == 135
 
-    assert sum(1 for v in PRIVILEGE_CROSSWALK.values() if v["SELECT"]) == 132
+    assert sum(1 for v in PRIVILEGE_CROSSWALK.values() if v["SELECT"]) == 135
     assert sum(1 for v in PRIVILEGE_CROSSWALK.values() if v["INSERT"]) == 108
     assert sum(1 for v in PRIVILEGE_CROSSWALK.values() if v["UPDATE"]) == 107
-    assert sum(1 for v in PRIVILEGE_CROSSWALK.values() if v["DELETE"]) == 90
+    assert sum(1 for v in PRIVILEGE_CROSSWALK.values() if v["DELETE"]) == 89
     assert sum(1 for v in PRIVILEGE_CROSSWALK.values() if v["TRUNCATE"]) == 0
     assert sum(1 for v in PRIVILEGE_CROSSWALK.values() if v["REFERENCES"]) == 0
     assert sum(1 for v in PRIVILEGE_CROSSWALK.values() if v["TRIGGER"]) == 0
@@ -2949,7 +2949,7 @@ def test_adversarial_sensitive_columns_unrestricted_select_crosswalk():
         if any(any(k in c.lower() for k in sensitive_keywords) for c in cols):
             sensitive_tables.append(tbl_name)
 
-    assert len(sensitive_tables) == 21
+    assert len(sensitive_tables) == 23
 
     for tbl in sensitive_tables:
         # All sensitive tables must be classified and have RLS defined
@@ -2988,7 +2988,7 @@ def test_adversarial_privilege_ddl_exact_309_statements_and_effective_paths():
     ddl = generate_privilege_grants_ddl("acrevia_staging_app")
     stmts = [s.strip() for s in ddl.split(";") if s.strip()]
 
-    assert len(stmts) == 309
+    assert len(stmts) == 319
 
     schema_stmts = [s for s in stmts if "SCHEMA public" in s or "SEQUENCES IN SCHEMA" in s]
     assert len(schema_stmts) == 3
@@ -2997,13 +2997,13 @@ def test_adversarial_privilege_ddl_exact_309_statements_and_effective_paths():
     assert "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO acrevia_staging_app" in schema_stmts[2]
 
     table_grants = [s for s in stmts if s.startswith("GRANT ") and "TABLE" in s]
-    assert len(table_grants) == 132
+    assert len(table_grants) == 135
 
     table_dml_revokes = [s for s in stmts if s.startswith("REVOKE ") and any(x in s for x in ["INSERT", "UPDATE", "DELETE"])]
-    assert len(table_dml_revokes) == 42
+    assert len(table_dml_revokes) == 46
 
     table_danger_revokes = [s for s in stmts if s.startswith("REVOKE TRUNCATE, REFERENCES, TRIGGER")]
-    assert len(table_danger_revokes) == 132
+    assert len(table_danger_revokes) == 135
 
 
 # ==============================================================================
@@ -4422,7 +4422,7 @@ def test_regional_pulse_recovery_endpoint_rbac_and_boundaries():
         # Case 5: Authorized caller on insufficient evidence signal (N=1) -> 400 Bad Request
         res_insuff = client.post("/api/v1/regional-pulse/signals/sig-end-insuff/recover")
         assert res_insuff.status_code == 400
-        assert "below threshold" in res_insuff.json()["detail"]
+        assert "below minimum privacy threshold" in res_insuff.json()["detail"]
 
         # Case 6: Client attempts to forge actor ID or roles via JSON body -> Server ignores, uses JWT context
         forged_payload = {
@@ -4888,7 +4888,7 @@ def test_regional_pulse_recovery_detects_pre_commit_evidence_mutation():
                 reason="Attempt recovery with mismatched district",
             )
         assert exc_400.value.status_code == 400
-        assert "below threshold" in exc_400.value.detail
+        assert "below minimum privacy threshold" in exc_400.value.detail
 
         # Signal status remains suppressed
         sig_check = s.get(RegionalSignal, "sig-pre-commit-mut")
@@ -4987,7 +4987,7 @@ def test_regional_pulse_recovery_post_lock_identity_map_freshness():
             )
 
         assert exc_400.value.status_code == 400
-        assert "below threshold" in exc_400.value.detail
+        assert "below minimum privacy threshold" in exc_400.value.detail
 
         # Step 4: Verify Farm 3 in caller's session now reflects the refreshed district
         assert pre_loaded_f3.district == "Karimnagar", "Identity map MUST be updated with fresh DB value"
@@ -6194,6 +6194,9 @@ def test_regional_pulse_complete_role_authority_matrix():
         s.add(UserRole(user_id=res_user.id, role_id="RESEARCHER"))
         s.add(UserRole(user_id=exp_user.id, role_id="AGRICULTURAL_EXPERT"))
         s.add(UserRole(user_id=adm_user.id, role_id="ADMIN"))
+        from backend.app.models.expert_profile import ExpertProfile, ExpertDistrictAssignment
+        s.add(ExpertProfile(id="prof-mat-1", user_id=exp_user.id, highest_degree="Ph.D.", institution="PJTSAU", verification_status="APPROVED"))
+        s.add(ExpertDistrictAssignment(id="assign-mat-1", expert_profile_id="prof-mat-1", user_id=exp_user.id, district="Warangal", is_active=True))
 
         f1 = Farm(id="f-mat-1", name="F1", state="Telangana", district="Warangal", mandal="M1", village="V1", owner_id="u-1")
         f2 = Farm(id="f-mat-2", name="F2", state="Telangana", district="Warangal", mandal="M1", village="V1", owner_id="u-2")
@@ -6568,6 +6571,11 @@ def test_regional_pulse_expert_review_self_certification_and_recovery_gap():
 
     u = User(id="u-exp-gap", phone="+919876543003", full_name="User ExpGap", email="expgap@test.com", hashed_password="x")
     s.add(u)
+    from backend.app.models.expert_profile import ExpertProfile, ExpertDistrictAssignment
+    s.add(ExpertProfile(id="prof-eg-1", user_id="agri-expert-1", highest_degree="Ph.D.", institution="PJTSAU", verification_status="APPROVED"))
+    s.add(ExpertDistrictAssignment(id="assign-eg-1", expert_profile_id="prof-eg-1", user_id="agri-expert-1", district="Warangal", is_active=True))
+    s.add(ExpertProfile(id="prof-eg-2", user_id="agri-expert-2", highest_degree="Ph.D.", institution="PJTSAU", verification_status="APPROVED"))
+    s.add(ExpertDistrictAssignment(id="assign-eg-2", expert_profile_id="prof-eg-2", user_id="agri-expert-2", district="Warangal", is_active=True))
     f1 = Farm(id="f-eg-1", owner_id="u-exp-gap", name="F1", state="Telangana", district="Warangal", mandal="M1", village="V1", total_acreage=1.0)
     f2 = Farm(id="f-eg-2", owner_id="u-exp-gap", name="F2", state="Telangana", district="Warangal", mandal="M2", village="V2", total_acreage=1.0)
     f3 = Farm(id="f-eg-3", owner_id="u-exp-gap", name="F3", state="Telangana", district="Warangal", mandal="M3", village="V3", total_acreage=1.0)

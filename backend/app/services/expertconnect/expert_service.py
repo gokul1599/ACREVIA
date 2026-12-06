@@ -7,7 +7,7 @@ import json
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from sqlalchemy.orm import Session
-from sqlalchemy import select, and_, desc
+from sqlalchemy import select, and_, desc, update
 
 from backend.app.core.exceptions import NotFoundException, AuthorizationException, ValidationException
 from backend.app.models.user import User, Role
@@ -159,6 +159,8 @@ class ExpertConnectService:
         """
         Lists review cases for verified experts.
         """
+        from backend.app.security.dependencies import verify_approved_expert
+        verify_approved_expert(db, current_user.id, [r.id for r in current_user.roles])
         stmt = select(ExpertReviewCase)
         conditions = []
         if status:
@@ -198,21 +200,58 @@ class ExpertConnectService:
         return results
 
     @classmethod
-    def claim_case(cls, case_id: str, expert_user: User, db: Session) -> ExpertReviewCase:
+    def claim_case(
+        cls,
+        case_id: str,
+        expert_user: User,
+        db: Session,
+        auto_commit: bool = True,
+    ) -> ExpertReviewCase:
         """
-        Expert claims a queued case atomically.
+        Expert claims a queued case atomically using a conditional UPDATE
+        (WHERE id = case_id AND status = 'QUEUED' AND assigned_expert_id IS NULL).
+        Same-expert retry on an already-assigned case is idempotent.
         """
+        from backend.app.security.dependencies import verify_approved_expert
+        verify_approved_expert(db, expert_user.id, [r.id for r in expert_user.roles])
         case = db.get(ExpertReviewCase, case_id)
         if not case:
             raise NotFoundException(f"Case '{case_id}' not found.")
 
-        if case.status != "QUEUED" and case.assigned_expert_id != expert_user.id:
+        if case.status == "ASSIGNED" and case.assigned_expert_id == expert_user.id:
+            return case
+
+        if case.status != "QUEUED" or (case.assigned_expert_id is not None and case.assigned_expert_id != expert_user.id):
             raise ValidationException(f"Case is already claimed or in status '{case.status}'.")
 
-        case.assigned_expert_id = expert_user.id
-        case.status = "ASSIGNED"
-        case.assigned_at = datetime.now(timezone.utc)
-        db.commit()
+        now_utc = datetime.now(timezone.utc)
+        res = db.execute(
+            update(ExpertReviewCase)
+            .where(
+                ExpertReviewCase.id == case_id,
+                ExpertReviewCase.status == "QUEUED",
+                ExpertReviewCase.assigned_expert_id.is_(None),
+            )
+            .values(
+                assigned_expert_id=expert_user.id,
+                status="ASSIGNED",
+                assigned_at=now_utc,
+                updated_at=now_utc,
+            )
+        )
+        if res.rowcount != 1:
+            db.expire(case)
+            refreshed = db.get(ExpertReviewCase, case_id)
+            if refreshed and refreshed.status == "ASSIGNED" and refreshed.assigned_expert_id == expert_user.id:
+                return refreshed
+            raise ValidationException(
+                f"Case is already claimed or in status '{refreshed.status if refreshed else case.status}'."
+            )
+
+        if auto_commit:
+            db.commit()
+        else:
+            db.flush()
         db.refresh(case)
         return case
 
@@ -348,9 +387,16 @@ class ExpertConnectService:
         """
         Expert submits certified diagnostic assessment, completing the case.
         """
+        from backend.app.security.dependencies import verify_approved_expert
+        expert_roles = [r.id for r in expert_user.roles]
+        verify_approved_expert(db, expert_user.id, expert_roles)
+
         case = db.get(ExpertReviewCase, case_id)
         if not case:
             raise NotFoundException(f"Case '{case_id}' not found.")
+
+        if case.assigned_expert_id and case.assigned_expert_id != expert_user.id and "ADMIN" not in expert_roles:
+            raise ValidationException("Case is assigned to a different expert.")
 
         if case.assessment:
             raise ValidationException("Case already has an assessment. Use revision endpoint to update.")
@@ -386,11 +432,17 @@ class ExpertConnectService:
         """
         Revises existing assessment, archiving prior content immutably in ExpertAssessmentRevision.
         """
+        from backend.app.security.dependencies import verify_approved_expert
+        expert_roles = [r.id for r in expert_user.roles]
+        verify_approved_expert(db, expert_user.id, expert_roles)
+
         case = db.get(ExpertReviewCase, case_id)
         if not case or not case.assessment:
             raise NotFoundException(f"No existing assessment found for case '{case_id}'.")
 
         a = case.assessment
+        if a.expert_id != expert_user.id and "ADMIN" not in expert_roles:
+            raise AuthorizationException("Only the authoring expert or an administrator may revise this assessment.")
 
         # Archive snapshot
         prior_snapshot = {
